@@ -140,8 +140,9 @@ final class SmarterSelectionTests: XCTestCase {
         XCTAssertEqual(repo.activity, 1_700_000_000)
         let del = try XCTUnwrap(EngineEvent.parse(#"{"event":"deleted","path":"/r/target","category":"rust","freed":1,"files":1,"dry_run":false,"trashed_to":"/Users/u/.Trash/target"}"#))
         XCTAssertEqual(del.trashedTo, "/Users/u/.Trash/target")
-        let dupes = try XCTUnwrap(EngineEvent.parse(#"{"event":"dupes","groups":[{"name":"react","version":"18.2.0","copies":3,"bytes":100,"wasted":200,"paths":["/a","/b","/c"]}],"packages":40,"wasted":200,"elapsed_ms":5}"#))
+        let dupes = try XCTUnwrap(EngineEvent.parse(#"{"event":"dupes","groups":[{"name":"react","version":"18.2.0","copies":3,"bytes":100,"wasted":200,"paths":["/a","/b","/c"]}],"total_groups":712,"packages":40,"wasted":200,"elapsed_ms":5}"#))
         XCTAssertEqual(dupes.groups?.first?.id, "react@18.2.0")
+        XCTAssertEqual(dupes.totalGroups, 712)
         XCTAssertEqual(dupes.wasted, 200)
         XCTAssertEqual(dupes.packages, 40)
     }
@@ -149,8 +150,11 @@ final class SmarterSelectionTests: XCTestCase {
     func testDockerSizes() {
         XCTAssertEqual(SystemCleaner.parseDockerSize("1.5GB (50%)"), 1_500_000_000)
         XCTAssertEqual(SystemCleaner.parseDockerSize("512kB"), 512_000)
+        XCTAssertEqual(SystemCleaner.parseDockerSize("2GiB (100%)"), 2 * 1_073_741_824)
+        XCTAssertEqual(SystemCleaner.parseDockerSize("256MiB"), 256 * 1_048_576)
         XCTAssertEqual(SystemCleaner.parseDockerSize("0B"), 0)
         XCTAssertNil(SystemCleaner.parseDockerSize(""))
+        XCTAssertNil(SystemCleaner.parseDockerSize("GB"))
     }
 
     func testInUseMatchesProjectWorkingDirectory() {
@@ -158,7 +162,10 @@ final class SmarterSelectionTests: XCTestCase {
             item("/code/a/target", project: "/code/a"),
             item("/code/b/node_modules", project: "/code/b"),
             item("/code/mono/web/node_modules", project: "/code/mono/web", repo: "/code/mono"),
+            item("/code/vite-app/.vite", project: "/code/vite-app"),
             item("/Users/u/Library/Developer/Xcode/DerivedData", project: "", global: true),
+            item("/Users/u/Library/Developer/Xcode/UserData/Previews", project: "", global: true),
+            item("/Users/u/Library/Developer/CoreSimulator/Caches", project: "", global: true),
         ]
         let procs: [ProcessScanner.Proc] = [
             .init(pid: 1, name: "cargo", cwd: "/code/a/src"),
@@ -167,12 +174,23 @@ final class SmarterSelectionTests: XCTestCase {
             .init(pid: 4, name: "node", cwd: "/"),
             .init(pid: 5, name: "Xcode", cwd: "/"),
             .init(pid: 6, name: "cargo", cwd: "/code/ab"),
+            .init(pid: 7, name: "esbuild", cwd: "/code/vite-app"),
+            .init(pid: 8, name: "Simulator", cwd: "/"),
         ]
         let used = ProcessScanner.inUse(items, processes: procs)
         XCTAssertEqual(used["/code/a/target"], "cargo")
         XCTAssertNil(used["/code/b/node_modules"])
         XCTAssertEqual(used["/code/mono/web/node_modules"], "node")
+        XCTAssertEqual(used["/code/vite-app/.vite"], "esbuild")
         XCTAssertEqual(used["/Users/u/Library/Developer/Xcode/DerivedData"], "Xcode")
+        XCTAssertEqual(used["/Users/u/Library/Developer/Xcode/UserData/Previews"], "Xcode")
+        XCTAssertEqual(used["/Users/u/Library/Developer/CoreSimulator/Caches"], "Simulator")
+    }
+
+    func testDiskInfoReadsVolumeName() {
+        let info = DiskInfo.current()
+        XCTAssertFalse(info.volumeName.isEmpty)
+        XCTAssertGreaterThan(info.total, 0)
     }
 
     func testCanUndoOnlyUnrestoredTrashCleanups() throws {

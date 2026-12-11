@@ -1,6 +1,6 @@
-target/
-build/
-bin/
+/target/
+/build/
+/bin/
 app/.build/
 .build/
 .swiftpm/

@@ -13,9 +13,10 @@ enum ProcessScanner {
     /// Process names that read or write build output and dependency folders.
     static let buildTools: Set<String> = [
         "cargo", "rustc", "xcodebuild", "swift-build", "swift-frontend", "swift-test", "swift",
-        "node", "npm", "npx", "pnpm", "yarn", "bun", "deno", "gradle", "java", "kotlin", "flutter", "dart",
+        "swiftc", "swift-driver", "node", "npm", "npx", "pnpm", "yarn", "bun", "deno", "esbuild",
+        "biome", "turbo", "oxlint", "swc", "gradle", "java", "kotlin", "flutter", "dart",
         "python", "python3", "pytest", "pip", "uv", "poetry", "mix", "beam.smp", "elixir", "stack", "ghc", "cabal",
-        "zig", "dotnet", "cmake", "make", "ninja", "clang", "go", "pod", "terraform", "mvn", "sbt",
+        "zig", "dotnet", "cmake", "make", "ninja", "meson", "bazel", "clang", "go", "pod", "terraform", "mvn", "sbt",
     ]
 
     /// Every process of this user with its working directory.
@@ -56,15 +57,21 @@ enum ProcessScanner {
     }
 
     /// Item path → name of the tool using it, for items whose project has a
-    /// build tool running in it. Global DerivedData counts as used while Xcode runs.
+    /// build tool running in it. Global Xcode caches count as used while Xcode/Simulator runs.
     static func inUse(_ items: [CleanItem], processes: [Proc] = processes()) -> [String: String] {
         // Apps launched from Finder run in "/"; that says nothing about a project.
         let tools = processes.filter { isBuildTool($0.name) && $0.cwd != "/" }
         let xcode = processes.first { $0.name == "Xcode" || $0.name == "xcodebuild" }
+        let simulator = processes.first { $0.name == "Simulator" }
         var out: [String: String] = [:]
         for item in items where item.status != .deleted {
             if item.isGlobal {
-                if let xcode, item.path.hasSuffix("/Xcode/DerivedData") { out[item.path] = xcode.name }
+                if let xcode,
+                   item.path.hasSuffix("/Xcode/DerivedData") || item.path.hasSuffix("/Xcode/UserData/Previews") {
+                    out[item.path] = xcode.name
+                } else if let sim = simulator ?? xcode, item.path.hasSuffix("/CoreSimulator/Caches") {
+                    out[item.path] = sim.name
+                }
                 continue
             }
             let roots = Set([item.project, item.groupKey])

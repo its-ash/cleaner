@@ -5,12 +5,39 @@ import SwiftUI
 
 struct ProjectsView: View {
     @Environment(AppModel.self) private var model
+    @Environment(Preferences.self) private var prefs
     @State private var search = ""
     @State private var expanded: Set<String> = []
+    @State private var sort: Sort = .size
+
+    enum Sort: String, CaseIterable, Identifiable {
+        case size = "Size"
+        case oldest = "Oldest"
+        case newest = "Newest"
+        case name = "Name"
+        var id: String { rawValue }
+    }
+
+    private func sorted(_ list: [AppModel.ProjectSummary]) -> [AppModel.ProjectSummary] {
+        switch sort {
+        case .size: return list.sorted { $0.bytes > $1.bytes }
+        case .oldest: return list.sorted { ($0.newest ?? .distantPast) < ($1.newest ?? .distantPast) }
+        case .newest: return list.sorted { ($0.newest ?? .distantPast) > ($1.newest ?? .distantPast) }
+        case .name: return list.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        }
+    }
 
     var body: some View {
-        let q = search.lowercased()
-        let projects = model.projectSummaries.filter { q.isEmpty || $0.name.lowercased().contains(q) || $0.id.lowercased().contains(q) }
+        let q = search.trimmingCharacters(in: .whitespaces).lowercased()
+        let projects = sorted(model.projectSummaries.filter {
+            q.isEmpty || $0.name.lowercased().contains(q) || $0.id.lowercased().contains(q)
+        })
+        let all = projects.flatMap(\.items)
+        let ticked = all.filter(model.isMarked)
+        let tickedBytes = ticked.reduce(Int64(0)) { $0 + ($1.size ?? 0) }
+        let shownBytes = all.reduce(Int64(0)) { $0 + ($1.size ?? 0) }
+        let allExpanded = !projects.isEmpty && projects.allSatisfy { expanded.contains($0.id) }
+
         Group {
             if model.projectSummaries.isEmpty {
                 ContentUnavailableView("No projects", systemImage: "folder",
@@ -35,10 +62,8 @@ struct ProjectsView: View {
                 }
                 .searchable(text: $search, placement: .toolbar, prompt: "Find a project")
                 .safeAreaInset(edge: .top, spacing: 0) {
-                    let all = projects.flatMap(\.items)
-                    let ticked = all.filter(model.isMarked)
                     VStack(spacing: 0) {
-                        HStack {
+                        HStack(spacing: 12) {
                             Toggle(isOn: Binding(
                                 get: { !all.isEmpty && ticked.count == all.count },
                                 set: { model.mark(all, $0) }
@@ -47,16 +72,52 @@ struct ProjectsView: View {
                             }
                             .toggleStyle(.checkbox)
                             .disabled(all.isEmpty || model.phase == .deleting)
-                            Text("\(ticked.count) of \(all.count) folders ticked")
+                            Text("\(projects.count) project\(projects.count == 1 ? "" : "s") · \(ticked.count) of \(all.count) folders ticked")
                                 .font(.callout)
                                 .foregroundStyle(.secondary)
                             Spacer()
+                            Button(allExpanded ? "Collapse All" : "Expand All") {
+                                if allExpanded { expanded.removeAll() } else { expanded = Set(projects.map(\.id)) }
+                            }
+                            .buttonStyle(.borderless)
+                            .font(.callout)
+                            .disabled(projects.isEmpty)
+                            Picker("Sort", selection: $sort) {
+                                ForEach(Sort.allCases) { Text($0.rawValue).tag($0) }
+                            }
+                            .fixedSize()
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 7)
                         Divider()
                     }
                     .background(.bar)
+                }
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    VStack(spacing: 0) {
+                        Divider()
+                        HStack(spacing: 12) {
+                            Text("\(ticked.count) of \(all.count) ticked")
+                                .font(.callout.weight(.medium))
+                            Text("\(Format.bytes(tickedBytes)) of \(Format.bytes(shownBytes))")
+                                .font(.callout.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Toggle("Move to Trash", isOn: Binding(get: { prefs.useTrash }, set: { prefs.useTrash = $0 }))
+                                .toggleStyle(.checkbox)
+                            Button {
+                                model.requestClean(ticked)
+                            } label: {
+                                Label(ticked.isEmpty ? "Clean" : "Clean \(Format.bytes(tickedBytes))",
+                                      systemImage: prefs.useTrash ? "trash" : "sparkles")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(ticked.isEmpty || model.phase.isBusy)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                        .background(.bar)
+                    }
                 }
             }
         }
@@ -71,6 +132,7 @@ private struct ProjectRow: View {
 
     var body: some View {
         let ticked = project.items.filter(model.isMarked)
+        let protection = project.items.compactMap { model.protection(for: $0) }.first
         HStack(spacing: 10) {
             Toggle("", isOn: Binding(
                 get: { !ticked.isEmpty && ticked.count == project.items.count },
@@ -80,7 +142,15 @@ private struct ProjectRow: View {
             .toggleStyle(.checkbox)
             Image(systemName: "folder.fill").foregroundStyle(.blue)
             VStack(alignment: .leading, spacing: 2) {
-                Text(project.name).font(.body.weight(.semibold))
+                HStack(spacing: 5) {
+                    Text(project.name).font(.body.weight(.semibold))
+                    if let protection {
+                        Image(systemName: protection.symbol)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .help(protection.label + " — not ticked automatically.")
+                    }
+                }
                 Text(Format.path(project.id)).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
             }
             Spacer()
@@ -126,6 +196,15 @@ private struct ProjectItemRow: View {
             Image(systemName: CategoryStyle.of(item.category).symbol)
                 .foregroundStyle(CategoryStyle.of(item.category).color)
             Text(relative).lineLimit(1).truncationMode(.head)
+            if item.aggressive {
+                Pill(text: "aggressive", color: .orange)
+            }
+            if let p = model.protection(for: item) {
+                Image(systemName: p.symbol)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .help(p.label)
+            }
             Text(item.description).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             Spacer()
             Text(Format.bytes(item.size)).monospacedDigit().foregroundStyle(.secondary)
@@ -154,7 +233,7 @@ struct HistoryView: View {
                     HStack(spacing: 16) {
                         StatCard(title: "Freed", value: Format.bytes(model.totalFreedAllTime),
                                  detail: "permanently deleted", symbol: "sparkles", tint: .accentColor)
-                        StatCard(title: "Moved to Trash", value: Format.bytes(model.history.filter(\.trash).reduce(0) { $0 + $1.bytes }),
+                        StatCard(title: "Moved to Trash", value: Format.bytes(model.totalTrashedAllTime),
                                  detail: "empty the Trash to free it", symbol: "trash", tint: .orange)
                         StatCard(title: "Folders removed", value: model.history.reduce(0) { $0 + $1.count }.formatted(),
                                  detail: "in \(model.history.count) cleanups", symbol: "folder.badge.minus", tint: .purple)
@@ -271,30 +350,38 @@ struct RulesView: View {
                         .foregroundStyle(.secondary)
                 }
                 ForEach(catalog.categories) { c in
-                    let rules = catalog.rules.filter { $0.category == c.id && (q.isEmpty || $0.name.lowercased().contains(q) || $0.description.lowercased().contains(q)) }
+                    let categoryMatches = q.isEmpty || c.title.lowercased().contains(q) || c.id.lowercased().contains(q)
+                    let rules = catalog.rules.filter {
+                        $0.category == c.id && (categoryMatches || $0.name.lowercased().contains(q)
+                            || $0.description.lowercased().contains(q) || $0.marker.lowercased().contains(q))
+                    }
                     if !rules.isEmpty {
+                        let disabled = prefs.disabledCategories.contains(c.id)
                         Section {
                             ForEach(rules) { r in
                                 HStack(alignment: .firstTextBaseline) {
                                     Text(r.name).font(.body.monospaced().weight(.medium)).frame(width: 190, alignment: .leading)
-                                    Text(r.marker == "*" ? "any parent" : "next to \(r.marker)")
+                                    Text(r.marker)
                                         .font(.caption.monospaced())
                                         .foregroundStyle(.secondary)
-                                        .frame(width: 210, alignment: .leading)
+                                        .frame(width: 240, alignment: .leading)
                                     Text(r.description).foregroundStyle(.secondary)
                                     Spacer()
                                     if r.aggressive {
-                                        Text("aggressive").font(.caption2).foregroundStyle(.orange)
+                                        Pill(text: "aggressive", color: .orange)
                                     }
                                 }
+                                .opacity(disabled ? 0.5 : 1)
                             }
                         } header: {
                             categoryHeader(c)
                         }
                     }
                 }
-                let caches = catalog.global.filter { q.isEmpty || $0.label.lowercased().contains(q) || $0.path.lowercased().contains(q) }
+                let globalMatches = q.isEmpty || "global caches".contains(q)
+                let caches = catalog.global.filter { globalMatches || $0.label.lowercased().contains(q) || $0.path.lowercased().contains(q) }
                 if !caches.isEmpty {
+                    let disabled = prefs.disabledCategories.contains("global") || !prefs.includeGlobal
                     Section {
                         ForEach(caches) { g in
                             HStack {
@@ -305,6 +392,7 @@ struct RulesView: View {
                                     Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).help("Present on this Mac")
                                 }
                             }
+                            .opacity(disabled ? 0.5 : 1)
                         }
                     } header: {
                         categoryHeader(.init(id: "global", title: "Global caches"))

@@ -157,9 +157,9 @@ struct CleanupResultSheet: View {
             Image(systemName: summary.failed.isEmpty ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
                 .font(.system(size: 46))
                 .foregroundStyle(summary.failed.isEmpty ? Color.green : Color.yellow)
-            Text(summary.trash ? "Moved \(Format.bytes(summary.bytes)) to the Trash" : "Freed \(Format.bytes(summary.bytes))")
+            Text(headline)
                 .font(.title2.weight(.semibold))
-            Text("\(summary.deleted) folders \(summary.trash ? "moved" : "removed") in \(Format.duration(ms: summary.elapsedMs)). \(Format.bytes(model.disk.available)) now free.")
+            Text("\(summary.deleted) folder\(summary.deleted == 1 ? "" : "s") \(summary.trash ? "moved" : "removed") in \(Format.duration(ms: summary.elapsedMs)). \(Format.bytes(model.disk.available)) now free.")
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
             if let restored = summary.restored {
@@ -192,6 +192,9 @@ struct CleanupResultSheet: View {
             }
 
             HStack {
+                if summary.trash && summary.deleted > 0 && summary.restored == nil {
+                    Button("Open Trash") { model.openTrashInFinder() }
+                }
                 if let id = summary.recordID, summary.restored == nil,
                    let record = model.history.first(where: { $0.id == id }), record.canUndo {
                     Button {
@@ -210,5 +213,12 @@ struct CleanupResultSheet: View {
         }
         .padding(26)
         .frame(width: 440)
+    }
+
+    private var headline: String {
+        if summary.deleted == 0 && !summary.failed.isEmpty {
+            return "Could not clean \(summary.failed.count) folder\(summary.failed.count == 1 ? "" : "s")"
+        }
+        return summary.trash ? "Moved \(Format.bytes(summary.bytes)) to the Trash" : "Freed \(Format.bytes(summary.bytes))"
     }
 }

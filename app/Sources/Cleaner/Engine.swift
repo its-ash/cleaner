@@ -12,7 +12,7 @@ final class Engine: @unchecked Sendable {
         var errorDescription: String? {
             switch self {
             case .notFound:
-                return "The cleaner-engine back-end was not found. Rebuild the app with `make app`."
+                return "The cleaner-engine back-end was not found. Rebuild the app with `make install`."
             case .failed(let message):
                 return message
             }
@@ -37,17 +37,24 @@ final class Engine: @unchecked Sendable {
         if let exeDir {
             candidates.append(exeDir.appendingPathComponent("cleaner-engine"))
         }
-        // Development: app/.build/<config>/Cleaner -> repo/target/{release,debug}/cleaner-engine
+        // Development: app/.build/<config>/Cleaner -> repo/target/{debug,release}/cleaner-engine
+        // Prefer debug builds in DEBUG configurations so `make run` never picks a stale release binary.
+        #if DEBUG
+        let relPaths = ["target/debug/cleaner-engine", "target/release/cleaner-engine"]
+        #else
+        let relPaths = ["target/release/cleaner-engine", "target/debug/cleaner-engine"]
+        #endif
         var dir = exeDir
         for _ in 0..<6 {
             guard let d = dir else { break }
-            candidates.append(d.appendingPathComponent("target/release/cleaner-engine"))
-            candidates.append(d.appendingPathComponent("target/debug/cleaner-engine"))
+            for rel in relPaths { candidates.append(d.appendingPathComponent(rel)) }
             dir = d.deletingLastPathComponent()
         }
         let cwd = URL(fileURLWithPath: fm.currentDirectoryPath)
-        candidates.append(cwd.appendingPathComponent("target/release/cleaner-engine"))
-        candidates.append(cwd.appendingPathComponent("../target/release/cleaner-engine"))
+        for rel in relPaths {
+            candidates.append(cwd.appendingPathComponent(rel))
+            candidates.append(cwd.appendingPathComponent("../" + rel))
+        }
         return candidates.first { fm.isExecutableFile(atPath: $0.standardizedFileURL.path) }?.standardizedFileURL
     }()
 
@@ -96,6 +103,11 @@ final class Engine: @unchecked Sendable {
             }
 
             let reader = Task.detached {
+                defer {
+                    if process.isRunning { process.terminate() }
+                    process.waitUntilExit()
+                    self.lock.withLock { _ = self.running.removeValue(forKey: key) }
+                }
                 var lastError: String?
                 do {
                     for try await line in out.fileHandleForReading.bytes.lines {
@@ -108,7 +120,6 @@ final class Engine: @unchecked Sendable {
                     return
                 }
                 process.waitUntilExit()
-                self.lock.withLock { _ = self.running.removeValue(forKey: key) }
                 if process.terminationReason == .uncaughtSignal {
                     continuation.finish(throwing: CancellationError())
                 } else if process.terminationStatus != 0 {

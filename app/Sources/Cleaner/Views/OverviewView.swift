@@ -15,14 +15,20 @@ struct OverviewView: View {
                     HeroCard(model: model)
                     HStack(alignment: .top, spacing: 16) {
                         StatCard(title: "Reclaimable", value: Format.bytes(model.totalBytes),
-                                 detail: "\(model.visibleItems.count) folders", symbol: "sparkles", tint: .accentColor)
+                                 detail: "\(model.visibleItems.count) folders", symbol: "sparkles", tint: .accentColor) {
+                            selection = .all
+                        }
                         StatCard(title: "Selected", value: Format.bytes(model.markedBytes),
-                                 detail: "\(model.markedItems.count) folders ticked", symbol: "checkmark.circle.fill", tint: .green)
+                                 detail: "\(model.markedItems.count) folders ticked", symbol: "checkmark.circle.fill", tint: .green) {
+                            selection = .all
+                        }
                         StatCard(title: "Free space", value: Format.bytes(model.disk.available),
                                  detail: "of \(Format.bytes(model.disk.total))", symbol: "internaldrive.fill",
                                  tint: model.disk.usedFraction > 0.9 ? .red : .blue)
-                        StatCard(title: "Freed so far", value: Format.bytes(model.totalFreedAllTime),
-                                 detail: "\(model.history.count) cleanups", symbol: "clock.arrow.circlepath", tint: .purple)
+                        StatCard(title: reclaimedTitle, value: Format.bytes(model.totalReclaimedAllTime),
+                                 detail: reclaimedDetail, symbol: "clock.arrow.circlepath", tint: .purple) {
+                            selection = .history
+                        }
                     }
 
                     HStack(alignment: .top, spacing: 16) {
@@ -45,6 +51,17 @@ struct OverviewView: View {
             .frame(maxWidth: 1100, alignment: .leading)
             .frame(maxWidth: .infinity)
         }
+    }
+
+    private var reclaimedTitle: String {
+        model.totalFreedAllTime == 0 && model.totalTrashedAllTime > 0 ? "Moved to Trash" : "Reclaimed so far"
+    }
+
+    private var reclaimedDetail: String {
+        if model.totalFreedAllTime > 0 && model.totalTrashedAllTime > 0 {
+            return "\(Format.bytes(model.totalFreedAllTime)) freed · \(Format.bytes(model.totalTrashedAllTime)) trashed"
+        }
+        return "\(model.history.count) cleanup\(model.history.count == 1 ? "" : "s")"
     }
 }
 
@@ -73,9 +90,11 @@ struct StatCard: View {
     let detail: String
     let symbol: String
     let tint: Color
+    var action: (() -> Void)? = nil
+    @State private var hovering = false
 
     var body: some View {
-        Card {
+        let content = VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
                 IconTile(symbol: symbol, color: tint, size: 24)
                 Text(title).font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
@@ -88,6 +107,19 @@ struct StatCard: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
             Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+        }
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .cardSurface(hovering: action != nil && hovering)
+
+        if let action {
+            Button(action: action) {
+                content.contentShape(RoundedRectangle(cornerRadius: Theme.corner))
+            }
+            .buttonStyle(.plain)
+            .onHover { h in withAnimation(.snappy(duration: 0.16)) { hovering = h } }
+        } else {
+            content
         }
     }
 }
@@ -104,14 +136,15 @@ private struct HeroCard: View {
         HStack(spacing: 28) {
             UsageRing(
                 segments: [(otherUsed / total, Color.white.opacity(0.55)), (reclaim / total, Color.white)],
-                lineWidth: 14,
-                center: AnyView(VStack(spacing: 0) {
+                lineWidth: 14
+            ) {
+                VStack(spacing: 0) {
                     Text("\(Int((disk.usedFraction * 100).rounded()))%")
                         .font(.system(size: 26, weight: .bold, design: .rounded))
                         .contentTransition(.numericText())
                     Text("used").font(.caption).opacity(0.8)
-                })
-            )
+                }
+            }
             .frame(width: 118, height: 118)
 
             VStack(alignment: .leading, spacing: 6) {
@@ -201,10 +234,10 @@ private struct QuickActions: View {
                            detail: model.dupes.isEmpty ? "Same package installed many times" : "\(Format.bytes(model.dupesWasted)) wasted",
                            symbol: "square.on.square", color: .pink) { model.selection = .duplicates }
                 ActionTile(title: "Docker & Simulators",
-                           detail: "Images, volumes, old simulators",
+                           detail: "Images, volumes, simulators, Trash",
                            symbol: "shippingbox.fill", color: .teal) { model.selection = .system }
                 ActionTile(title: "History",
-                           detail: "\(model.history.count) cleanups · \(Format.bytes(model.totalFreedAllTime)) freed",
+                           detail: "\(model.history.count) cleanup\(model.history.count == 1 ? "" : "s") · \(Format.bytes(model.totalReclaimedAllTime)) reclaimed",
                            symbol: "clock.arrow.circlepath", color: .purple) { model.selection = .history }
             }
         }
@@ -241,49 +274,6 @@ private struct WelcomeCard: View {
                     .padding(.top, 4)
                 }
             }
-        }
-    }
-}
-
-private struct DiskBar: View {
-    @Environment(AppModel.self) private var model
-
-    var body: some View {
-        let disk = model.disk
-        let total = Double(max(disk.total, 1))
-        let reclaim = min(Double(model.totalBytes), Double(disk.used))
-        let otherUsed = Double(disk.used) - reclaim
-        Card(title: "Disk") {
-            GeometryReader { geo in
-                HStack(spacing: 0) {
-                    Rectangle().fill(Color.secondary.opacity(0.55))
-                        .frame(width: geo.size.width * otherUsed / total)
-                    Rectangle().fill(Color.accentColor)
-                        .frame(width: geo.size.width * reclaim / total)
-                    Rectangle().fill(Color.secondary.opacity(0.12))
-                }
-            }
-            .frame(height: 14)
-            .clipShape(Capsule())
-            HStack(spacing: 16) {
-                legend(.secondary.opacity(0.55), "Used", Int64(otherUsed))
-                legend(.accentColor, "Reclaimable", Int64(reclaim))
-                legend(.secondary.opacity(0.12), "Free", disk.available)
-                Spacer()
-                if disk.available > 0 && model.totalBytes > 0 {
-                    Text("Cleaning everything would add \(Int((Double(model.totalBytes) / Double(disk.available) * 100).rounded()))% more free space")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-        }
-    }
-
-    private func legend(_ color: Color, _ label: String, _ bytes: Int64) -> some View {
-        HStack(spacing: 6) {
-            Circle().fill(color).frame(width: 9, height: 9)
-            Text(label).font(.caption)
-            Text(Format.bytes(bytes)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
         }
     }
 }
@@ -345,8 +335,25 @@ private struct TopProjectsChart: View {
     @Environment(AppModel.self) private var model
     @Binding var selection: SidebarItem?
 
+    private struct Row: Identifiable {
+        let id: String
+        let label: String
+        let bytes: Int64
+    }
+
     var body: some View {
-        let data = Array(model.projectSummaries.filter { $0.bytes > 0 }.prefix(7))
+        let raw = Array(model.projectSummaries.filter { $0.bytes > 0 }.prefix(7))
+        let nameCounts = Dictionary(raw.map { ($0.name, 1) }, uniquingKeysWith: +)
+        let data = raw.map { p -> Row in
+            let label: String
+            if (nameCounts[p.name] ?? 0) > 1 {
+                let parent = ((p.id as NSString).deletingLastPathComponent as NSString).lastPathComponent
+                label = parent.isEmpty ? p.name : "\(parent)/\(p.name)"
+            } else {
+                label = p.name
+            }
+            return Row(id: p.id, label: label, bytes: p.bytes)
+        }
         Card(title: "Biggest projects") {
             if data.isEmpty {
                 Text(model.phase.isBusy ? "Measuring…" : "No projects found yet.")
@@ -354,7 +361,7 @@ private struct TopProjectsChart: View {
                     .frame(maxWidth: .infinity, minHeight: 150)
             } else {
                 Chart(data) { p in
-                    BarMark(x: .value("Size", p.bytes), y: .value("Project", p.name))
+                    BarMark(x: .value("Size", p.bytes), y: .value("Project", p.label))
                         .foregroundStyle(Color.accentColor.gradient)
                         .cornerRadius(3)
                         .annotation(position: .trailing) {

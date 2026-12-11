@@ -248,7 +248,7 @@ struct DiskFooter: View {
             IconTile(symbol: "internaldrive.fill", color: .gray, size: 28)
             VStack(alignment: .leading, spacing: 5) {
                 HStack {
-                    Text("Macintosh HD").font(.caption.weight(.semibold))
+                    Text(disk.volumeName).font(.caption.weight(.semibold)).lineLimit(1)
                     Spacer()
                     Text("\(Format.bytes(disk.available)) free").font(.caption2).foregroundStyle(.secondary)
                 }

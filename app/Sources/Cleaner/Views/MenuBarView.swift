@@ -24,21 +24,30 @@ struct MenuBarView: View {
             if !model.categorySummaries.isEmpty {
                 VStack(spacing: 4) {
                     ForEach(model.categorySummaries.prefix(5)) { c in
-                        HStack {
-                            Image(systemName: CategoryStyle.of(c.id).symbol)
-                                .foregroundStyle(CategoryStyle.of(c.id).color)
-                                .frame(width: 16)
-                            Text(c.title).lineLimit(1)
-                            Spacer()
-                            Text(Format.bytes(c.bytes)).monospacedDigit().foregroundStyle(.secondary)
+                        Button {
+                            model.selection = .category(c.id)
+                            showMain()
+                        } label: {
+                            HStack {
+                                Image(systemName: CategoryStyle.of(c.id).symbol)
+                                    .foregroundStyle(CategoryStyle.of(c.id).color)
+                                    .frame(width: 16)
+                                Text(c.title).lineLimit(1)
+                                Spacer()
+                                Text(Format.bytes(c.bytes)).monospacedDigit().foregroundStyle(.secondary)
+                            }
+                            .font(.callout)
+                            .contentShape(Rectangle())
                         }
-                        .font(.callout)
+                        .buttonStyle(.plain)
                     }
                 }
             }
 
             VStack(alignment: .leading, spacing: 4) {
+                let tint: Color = model.disk.usedFraction > 0.9 ? .red : model.disk.usedFraction > 0.75 ? .orange : .accentColor
                 ProgressView(value: model.disk.usedFraction)
+                    .tint(tint)
                 Text("\(Format.bytes(model.disk.available)) free of \(Format.bytes(model.disk.total))")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -61,6 +70,17 @@ struct MenuBarView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(model.markedItems.isEmpty || model.phase.isBusy)
+            }
+
+            if model.undoableRecord != nil && !model.phase.isBusy {
+                Button {
+                    showMain()
+                    model.undoLastCleanup()
+                } label: {
+                    Label("Undo Last Cleanup", systemImage: "arrow.uturn.backward")
+                }
+                .buttonStyle(.link)
+                .font(.callout)
             }
 
             HStack {

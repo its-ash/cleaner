@@ -71,7 +71,7 @@ private struct GeneralSettings: View {
                     .onChange(of: prefs.dockBadge) { model.updateDockBadge() }
                 Toggle("Notify when a scan or cleanup finishes in the background", isOn: $prefs.notifications)
                     .disabled(!Notifier.available)
-                    .help(Notifier.available ? "" : "Notifications need the bundled Cleaner.app (make app).")
+                    .help(Notifier.available ? "" : "Notifications need the bundled Cleaner.app (make install).")
                 Toggle("Open at login", isOn: $launchAtLogin)
                     .disabled(!Notifier.available)
                     .onChange(of: launchAtLogin) { _, on in

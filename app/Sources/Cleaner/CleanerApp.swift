@@ -196,15 +196,15 @@ struct CleanerCommands: Commands {
                 .keyboardShortcut(.delete, modifiers: .command)
                 .disabled(model.markedItems.isEmpty || model.phase.isBusy)
             Divider()
-            Button("Select All") { model.mark(model.visibleItems, true) }
+            Button("Select All") { model.mark(model.scopedItems, true) }
                 .keyboardShortcut("a", modifiers: [.command, .option])
-            Button("Select None") { model.mark(model.visibleItems, false) }
+            Button("Select None") { model.mark(model.scopedItems, false) }
                 .keyboardShortcut("d", modifiers: [.command, .option])
-            Button("Select Stale (90+ days)") { model.markStale(in: model.visibleItems, days: 90) }
+            Button("Select Stale (90+ days)") { model.markStale(in: model.scopedItems, days: 90) }
             Divider()
-            Button("Export Report…") { model.exportCSV(model.visibleItems) }
+            Button("Export Report…") { model.exportCSV(model.scopedItems) }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
-                .disabled(model.visibleItems.isEmpty)
+                .disabled(model.scopedItems.isEmpty)
             Divider()
             Button("Undo Last Cleanup") { model.undoLastCleanup() }
                 .keyboardShortcut("z", modifiers: [.command, .option])

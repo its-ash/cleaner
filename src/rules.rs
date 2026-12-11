@@ -85,7 +85,16 @@ pub fn find_rule(
     parent: &ParentInfo,
     rules: &[&'static Rule],
 ) -> Option<&'static Rule> {
-    rules.iter().copied().find(|r| r.matches(name, parent))
+    let mut fallback = None;
+    for &r in rules {
+        if r.matches(name, parent) {
+            if !r.aggressive {
+                return Some(r);
+            }
+            fallback.get_or_insert(r);
+        }
+    }
+    fallback
 }
 
 /// Names of all entries inside `dir` (files and folders, symlinks not followed).
@@ -184,7 +193,16 @@ pub static RULES: &[Rule] = &[
     rule(".next", "node", NODE, "Next.js build"),
     rule(".nuxt", "node", NODE, "Nuxt build"),
     rule(".svelte-kit", "node", NODE, "SvelteKit build"),
+    rule(".astro", "node", NODE, "Astro build cache"),
+    rule(
+        ".react-router",
+        "node",
+        NODE,
+        "React Router generated types",
+    ),
+    rule(".vite", "node", NODE, "Vite cache"),
     rule(".turbo", "node", NODE, "Turborepo cache"),
+    rule(".nx", "node", NODE, "Nx workspace cache"),
     rule(".parcel-cache", "node", NODE, "Parcel cache"),
     rule(".angular", "node", NODE, "Angular cache"),
     rule(".expo", "node", NODE, "Expo cache"),
@@ -193,6 +211,7 @@ pub static RULES: &[Rule] = &[
     aggressive("build", "node", NODE, "JS build output"),
     aggressive("out", "node", NODE, "JS build output"),
     aggressive(".output", "node", NODE, "Nuxt/Nitro output"),
+    aggressive("storybook-static", "node", NODE, "Storybook static build"),
     aggressive("coverage", "node", NODE, "test coverage report"),
     aggressive(".cache", "node", NODE, "tool cache"),
     // Rust
@@ -200,6 +219,8 @@ pub static RULES: &[Rule] = &[
     // JVM
     rule("target", "java", MAVEN, "Maven build output"),
     rule("target", "java", SBT, "sbt build output"),
+    rule(".bloop", "java", SBT, "Scala Bloop build cache"),
+    rule(".metals", "java", SBT, "Scala Metals cache"),
     // Flutter / Dart
     rule(".dart_tool", "flutter", PUB, "Dart tool cache"),
     rule("build", "flutter", PUB, "Flutter build output"),
@@ -238,8 +259,12 @@ pub static RULES: &[Rule] = &[
         Marker::Always,
         "hypothesis database",
     ),
+    rule(".eggs", "python", PYTHON, "setuptools egg cache"),
     aggressive(".venv", "python", PYTHON, "virtualenv"),
     aggressive("venv", "python", PYTHON, "virtualenv"),
+    aggressive("htmlcov", "python", PYTHON, "Python coverage HTML report"),
+    aggressive("build", "python", PYTHON, "Python build output"),
+    aggressive("dist", "python", PYTHON, "Python distribution output"),
     // .NET
     rule("bin", "dotnet", DOTNET, ".NET Debug/Release binaries"),
     rule("obj", "dotnet", DOTNET, ".NET intermediate files"),
@@ -445,6 +470,19 @@ mod tests {
         let r = parse_custom("vendor:composer.json").unwrap();
         assert!(match_existing(&root.join("php/vendor"), &[r]).is_some());
         assert!(match_existing(&root.join("notes/vendor"), &[r]).is_none());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn prefers_non_aggressive_rule_when_markers_overlap() {
+        let root = std::env::temp_dir().join(format!("cleaner-overlap-{}", std::process::id()));
+        fs::create_dir_all(root.join("hybrid/build")).unwrap();
+        fs::write(root.join("hybrid/package.json"), "{}").unwrap();
+        fs::write(root.join("hybrid/build.gradle"), "").unwrap();
+
+        let matched = match_existing(&root.join("hybrid/build"), &all()).unwrap();
+        assert_eq!(matched.category, "gradle");
+        assert!(!matched.aggressive);
         fs::remove_dir_all(&root).unwrap();
     }
 }

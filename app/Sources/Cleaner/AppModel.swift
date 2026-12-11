@@ -47,10 +47,15 @@ final class AppModel {
 
     // Duplicate packages
     private(set) var dupes: [DupeGroup] = []
+    private(set) var dupesTotalGroups = 0
     private(set) var dupesWasted: Int64 = 0
     private(set) var dupesPackages = 0
     private(set) var dupesRunning = false
     private(set) var dupesScanned: Int?
+    private(set) var dupesPhase = ""
+    private(set) var dupesProgressDone: Int64 = 0
+    private(set) var dupesProgressTotal: Int64 = 0
+    private(set) var dupesCurrent: String?
 
     /// Run once when the current scan finishes (for "scan, then clean stale").
     private var afterScan: (@MainActor () -> Void)?
@@ -84,6 +89,7 @@ final class AppModel {
     private(set) var disk = DiskInfo.current()
 
     private var task: Task<Void, Never>?
+    private var dupesTask: Task<Void, Never>?
 
     init(prefs: Preferences) {
         self.prefs = prefs
@@ -91,6 +97,9 @@ final class AppModel {
         showOnboarding = !prefs.onboarded
         uninstaller.onUninstalled = { [weak self] names, paths, bytes in
             self?.recordUninstall(names: names, paths: paths, bytes: bytes)
+        }
+        system.onCleaned = { [weak self] title, bytes, trashed in
+            self?.recordSystemClean(title: title, bytes: bytes, trashed: trashed)
         }
         Task { await loadCatalog() }
         AppModel.shared = self
@@ -106,10 +115,20 @@ final class AppModel {
         }
     }
 
+    /// Items relevant to the active view (used by menu bar shortcuts like Select All / Export).
+    var scopedItems: [CleanItem] {
+        if case .category(let id) = selection {
+            return visibleItems.filter { $0.category == id }
+        }
+        return visibleItems
+    }
+
     var totalBytes: Int64 { visibleItems.reduce(0) { $0 + ($1.size ?? 0) } }
     var markedItems: [CleanItem] { visibleItems.filter { marked.contains($0.path) } }
     var markedBytes: Int64 { markedItems.reduce(0) { $0 + ($1.size ?? 0) } }
     var totalFreedAllTime: Int64 { history.filter { !$0.trash }.reduce(0) { $0 + $1.bytes } }
+    var totalTrashedAllTime: Int64 { history.filter { $0.trash && $0.restoredCount == nil }.reduce(0) { $0 + $1.bytes } }
+    var totalReclaimedAllTime: Int64 { totalFreedAllTime + totalTrashedAllTime }
 
     struct CategorySummary: Identifiable, Hashable {
         var id: String
@@ -170,11 +189,15 @@ final class AppModel {
         guard !phase.isBusy else { return }
         afterScan = action
         let roots = locations ?? prefs.locations
-        if roots.isEmpty && !prefs.includeGlobal {
+        let globalActive = prefs.includeGlobal && !prefs.disabledCategories.contains("global")
+        if roots.isEmpty && !globalActive {
             errorMessage = "Add a folder to scan in Settings → Locations, or drop a folder on the window."
             afterScan = nil
             return
         }
+        dupesTask?.cancel()
+        dupesTask = nil
+        dupesRunning = false
         items = []
         indexByEngineID = [:]
         indexByPath = [:]
@@ -183,6 +206,7 @@ final class AppModel {
         repoInfo = [:]
         inUse = [:]
         dupes = []
+        dupesTotalGroups = 0
         dupesScanned = nil
         dirsScanned = 0
         foundCount = 0
@@ -196,27 +220,67 @@ final class AppModel {
         let started = Date()
 
         task = Task {
+            var pendingFound: [EngineEvent] = []
+            var pendingMeasured: [EngineEvent] = []
+            var pendingRepos: [EngineEvent] = []
+            var lastFlush = ContinuousClock.now
+
+            @MainActor func flushScanBatch() {
+                if !pendingFound.isEmpty {
+                    for e in pendingFound { applyFound(e) }
+                    pendingFound.removeAll(keepingCapacity: true)
+                }
+                if !pendingMeasured.isEmpty {
+                    for e in pendingMeasured { applyMeasured(e) }
+                    pendingMeasured.removeAll(keepingCapacity: true)
+                }
+                if !pendingRepos.isEmpty {
+                    for e in pendingRepos { applyRepo(e) }
+                    pendingRepos.removeAll(keepingCapacity: true)
+                }
+                lastFlush = .now
+            }
+
             do {
                 for try await event in engine.stream(args) {
-                    handleScan(event)
+                    switch event.event {
+                    case "found":
+                        pendingFound.append(event)
+                    case "measured":
+                        pendingMeasured.append(event)
+                    case "repo":
+                        pendingRepos.append(event)
+                    case "done":
+                        flushScanBatch()
+                        lastScanMs = event.elapsedMs ?? 0
+                        dirsScanned = event.dirs ?? dirsScanned
+                    default:
+                        handleScanControl(event)
+                    }
+                    if ContinuousClock.now - lastFlush >= .milliseconds(75) {
+                        flushScanBatch()
+                    }
                 }
+                flushScanBatch()
                 if Task.isCancelled {
-                    finishScan(cancelled: true)
+                    await finishScan(cancelled: true)
                     return
                 }
                 lastScanDate = Date()
                 if lastScanMs == 0 { lastScanMs = Int64(Date().timeIntervalSince(started) * 1000) }
-                finishScan(cancelled: false)
+                await finishScan(cancelled: false)
             } catch is CancellationError {
-                finishScan(cancelled: true)
+                flushScanBatch()
+                await finishScan(cancelled: true)
             } catch {
+                flushScanBatch()
                 errorMessage = error.localizedDescription
-                finishScan(cancelled: true)
+                await finishScan(cancelled: true)
             }
         }
     }
 
-    private func handleScan(_ e: EngineEvent) {
+    private func handleScanControl(_ e: EngineEvent) {
         switch e.event {
         case "started":
             lastScanMs = 0
@@ -229,49 +293,6 @@ final class AppModel {
             dirsScanned = e.dirs ?? dirsScanned
             foundCount = e.found ?? foundCount
             currentPath = e.current
-        case "found":
-            // Ignore a path we already have: duplicate ids crash the table and the index.
-            guard let id = e.id, let path = e.path, indexByPath[path] == nil else { return }
-            let item = CleanItem(
-                engineID: id,
-                path: path,
-                name: e.name ?? (path as NSString).lastPathComponent,
-                category: e.category ?? "other",
-                categoryTitle: e.categoryTitle ?? title(for: e.category ?? ""),
-                description: e.description ?? "",
-                rule: e.rule ?? "",
-                project: e.project ?? (path as NSString).deletingLastPathComponent,
-                projectName: e.projectName ?? "",
-                repo: e.repo,
-                aggressive: e.aggressive ?? false
-            )
-            indexByEngineID[id] = items.count
-            indexByPath[path] = items.count
-            items.append(item)
-            if !item.aggressive && !item.isGlobal { marked.insert(path) }
-            phase = .measuring
-            progressTotal = Int64(items.count)
-        case "measured":
-            guard let id = e.id, let i = indexByEngineID[id] else { return }
-            items[i].size = e.size
-            items[i].files = e.files
-            items[i].modified = e.modified.map { Date(timeIntervalSince1970: TimeInterval($0)) }
-            let item = items[i]
-            if prefs.protectRecentDays > 0, !touched.contains(item.path),
-               let age = item.ageDays, age < prefs.protectRecentDays {
-                marked.remove(item.path)
-            }
-        case "repo":
-            guard let path = e.path else { return }
-            repoInfo[path] = RepoInfo(
-                dirty: e.dirty, activity: e.activity.map { Date(timeIntervalSince1970: TimeInterval($0)) }
-            )
-            for item in items where item.repo == path && !touched.contains(item.path) && gitProtection(item) != nil {
-                marked.remove(item.path)
-            }
-        case "done":
-            lastScanMs = e.elapsedMs ?? 0
-            dirsScanned = e.dirs ?? dirsScanned
         case "error":
             errorMessage = e.message
         default:
@@ -279,13 +300,59 @@ final class AppModel {
         }
     }
 
-    private func finishScan(cancelled: Bool) {
+    private func applyFound(_ e: EngineEvent) {
+        // Ignore a path we already have: duplicate ids crash the table and the index.
+        guard let id = e.id, let path = e.path, indexByPath[path] == nil else { return }
+        let item = CleanItem(
+            engineID: id,
+            path: path,
+            name: e.name ?? (path as NSString).lastPathComponent,
+            category: e.category ?? "other",
+            categoryTitle: e.categoryTitle ?? title(for: e.category ?? ""),
+            description: e.description ?? "",
+            rule: e.rule ?? "",
+            project: e.project ?? (path as NSString).deletingLastPathComponent,
+            projectName: e.projectName ?? "",
+            repo: e.repo,
+            aggressive: e.aggressive ?? false
+        )
+        indexByEngineID[id] = items.count
+        indexByPath[path] = items.count
+        items.append(item)
+        if !item.aggressive && !item.isGlobal { marked.insert(path) }
+        phase = .measuring
+        progressTotal = Int64(items.count)
+    }
+
+    private func applyMeasured(_ e: EngineEvent) {
+        guard let id = e.id, let i = indexByEngineID[id] else { return }
+        items[i].size = e.size
+        items[i].files = e.files
+        items[i].modified = e.modified.map { Date(timeIntervalSince1970: TimeInterval($0)) }
+        let item = items[i]
+        if prefs.protectRecentDays > 0, !touched.contains(item.path),
+           let age = item.ageDays, age < prefs.protectRecentDays {
+            marked.remove(item.path)
+        }
+    }
+
+    private func applyRepo(_ e: EngineEvent) {
+        guard let path = e.path else { return }
+        repoInfo[path] = RepoInfo(
+            dirty: e.dirty, activity: e.activity.map { Date(timeIntervalSince1970: TimeInterval($0)) }
+        )
+        for item in items where item.repo == path && !touched.contains(item.path) && gitProtection(item) != nil {
+            marked.remove(item.path)
+        }
+    }
+
+    private func finishScan(cancelled: Bool) async {
         phase = .idle
         currentPath = nil
         task = nil
         items.sort { $0.sortSize > $1.sortSize }
         rebuildIndex()
-        refreshInUse()
+        await refreshInUseAsync()
         for path in inUse.keys where !touched.contains(path) { marked.remove(path) }
         disk = DiskInfo.current()
         updateDockBadge()
@@ -306,6 +373,14 @@ final class AppModel {
     /// Re-reads running processes; cheap (a few ms).
     func refreshInUse() {
         inUse = prefs.skipInUse ? ProcessScanner.inUse(items) : [:]
+    }
+
+    /// Re-reads running processes off the main actor.
+    func refreshInUseAsync() async {
+        guard prefs.skipInUse else { inUse = [:]; return }
+        let snapshot = items
+        let procs = await Task.detached(priority: .userInitiated) { ProcessScanner.processes() }.value
+        inUse = ProcessScanner.inUse(snapshot, processes: procs)
     }
 
     private func gitProtection(_ item: CleanItem) -> Protection? {
@@ -332,6 +407,9 @@ final class AppModel {
 
     func stop() {
         task?.cancel()
+        dupesTask?.cancel()
+        dupesTask = nil
+        dupesRunning = false
         engine.cancelAll()
     }
 
@@ -462,13 +540,19 @@ final class AppModel {
             task = nil
             disk = DiskInfo.current()
             updateDockBadge()
-            Notifier.post(
-                enabled: prefs.notifications,
-                title: trash ? "Moved to Trash" : "Cleanup finished",
-                body: trash
-                    ? "\(deletedPaths.count) folders (\(Format.bytes(freed))) moved to the Trash."
-                    : "Freed \(Format.bytes(freed)) from \(deletedPaths.count) folders."
-            )
+            let notifTitle: String
+            let notifBody: String
+            if deletedPaths.isEmpty && !failures.isEmpty {
+                notifTitle = "Cleanup failed"
+                notifBody = "\(failures.count) folder\(failures.count == 1 ? "" : "s") could not be removed."
+            } else if trash {
+                notifTitle = "Moved to Trash"
+                notifBody = "\(deletedPaths.count) folder\(deletedPaths.count == 1 ? "" : "s") (\(Format.bytes(freed))) moved to the Trash."
+            } else {
+                notifTitle = "Cleanup finished"
+                notifBody = "Freed \(Format.bytes(freed)) from \(deletedPaths.count) folder\(deletedPaths.count == 1 ? "" : "s")."
+            }
+            Notifier.post(enabled: prefs.notifications, title: notifTitle, body: notifBody)
         }
     }
 
@@ -476,7 +560,7 @@ final class AppModel {
 
     /// The most recent cleanup that can still be put back.
     var undoableRecord: CleanupRecord? {
-        history.first.flatMap { $0.canUndo ? $0 : nil }
+        history.first(where: \.canUndo)
     }
 
     /// Moves the folders of a Trash cleanup back where they were.
@@ -509,7 +593,17 @@ final class AppModel {
                 errorMessage = error.localizedDescription
             }
             if let i = history.firstIndex(where: { $0.id == record.id }) {
-                history[i].restoredCount = restored.count
+                if failures.isEmpty {
+                    history[i].restoredCount = (history[i].restoredCount ?? 0) + restored.count
+                } else if !restored.isEmpty {
+                    // Remove restored paths so the user can retry only the failed ones.
+                    var remaining = history[i].trashed ?? [:]
+                    for p in restored { remaining.removeValue(forKey: p) }
+                    history[i].trashed = remaining.isEmpty ? nil : remaining
+                    if remaining.isEmpty {
+                        history[i].restoredCount = (history[i].restoredCount ?? 0) + restored.count
+                    }
+                }
                 HistoryStore.save(history)
             }
             for p in restored where status(of: p) == .deleted { setStatus(p, .ready) }
@@ -518,14 +612,18 @@ final class AppModel {
                 errorMessage = "Put back \(restored.count) of \(trashed.count) folders. These could not be restored:\n\(list)"
                     + (failures.count > 5 ? "\n…and \(failures.count - 5) more" : "")
             }
-            if cleanupSummary?.recordID == record.id { cleanupSummary?.restored = restored.count }
+            if cleanupSummary?.recordID == record.id, failures.isEmpty {
+                cleanupSummary?.restored = restored.count
+            }
             phase = .idle
             currentPath = nil
             task = nil
             disk = DiskInfo.current()
             updateDockBadge()
-            Notifier.post(enabled: prefs.notifications, title: "Cleanup undone",
-                          body: "\(restored.count) folders put back from the Trash.")
+            if !restored.isEmpty {
+                Notifier.post(enabled: prefs.notifications, title: "Cleanup undone",
+                              body: "\(restored.count) folder\(restored.count == 1 ? "" : "s") put back from the Trash.")
+            }
         }
     }
 
@@ -544,19 +642,44 @@ final class AppModel {
         let paths = nodeModulesItems.map(\.path)
         guard !paths.isEmpty, let payload = try? JSONEncoder().encode(paths) else { return }
         dupesRunning = true
-        Task {
+        dupesPhase = "reading"
+        dupesProgressDone = 0
+        dupesProgressTotal = Int64(paths.count)
+        dupesCurrent = nil
+        dupesTask = Task {
             do {
-                for try await e in engine.stream(["dupes"], stdin: payload) where e.event == "dupes" {
-                    dupes = e.groups ?? []
-                    dupesWasted = e.wasted ?? 0
-                    dupesPackages = e.packages ?? 0
+                for try await e in engine.stream(["dupes"], stdin: payload) {
+                    switch e.event {
+                    case "progress":
+                        dupesPhase = e.phase ?? dupesPhase
+                        dupesProgressDone = e.done ?? dupesProgressDone
+                        dupesProgressTotal = e.total ?? dupesProgressTotal
+                        dupesCurrent = e.current
+                    case "dupes":
+                        dupes = e.groups ?? []
+                        dupesTotalGroups = e.totalGroups ?? dupes.count
+                        dupesWasted = e.wasted ?? 0
+                        dupesPackages = e.packages ?? 0
+                    default:
+                        break
+                    }
                 }
-                dupesScanned = paths.count
+                if !Task.isCancelled { dupesScanned = paths.count }
+            } catch is CancellationError {
             } catch {
                 errorMessage = error.localizedDescription
             }
             dupesRunning = false
+            dupesCurrent = nil
+            dupesTask = nil
         }
+    }
+
+    func stopDuplicates() {
+        dupesTask?.cancel()
+        dupesTask = nil
+        dupesRunning = false
+        dupesCurrent = nil
     }
 
     // MARK: Automation (AppleScript, Services, URLs)
@@ -619,6 +742,23 @@ final class AppModel {
         refreshDisk()
     }
 
+    /// Records a Docker, Simulator, Android, or Trash cleanup in History and refreshes free space.
+    func recordSystemClean(title: String, bytes: Int64, trashed: Bool) {
+        if bytes > 0 {
+            let record = CleanupRecord(
+                date: Date(), count: 1, failed: 0, bytes: bytes, trash: trashed,
+                byCategory: ["system": bytes], paths: [title], trashed: nil
+            )
+            history.insert(record, at: 0)
+            HistoryStore.save(history)
+        }
+        refreshDisk()
+    }
+
+    func openTrashInFinder() {
+        NSWorkspace.shared.open(FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash"))
+    }
+
     func clearHistory() {
         history = []
         HistoryStore.save(history)
@@ -658,6 +798,7 @@ final class AppModel {
 // MARK: - Disk
 
 struct DiskInfo: Equatable {
+    var volumeName: String
     var total: Int64
     var available: Int64
     var used: Int64 { max(0, total - available) }
@@ -665,8 +806,9 @@ struct DiskInfo: Equatable {
 
     static func current() -> DiskInfo {
         let url = FileManager.default.homeDirectoryForCurrentUser
-        let values = try? url.resourceValues(forKeys: [.volumeTotalCapacityKey, .volumeAvailableCapacityForImportantUsageKey])
+        let values = try? url.resourceValues(forKeys: [.volumeNameKey, .volumeTotalCapacityKey, .volumeAvailableCapacityForImportantUsageKey])
         return DiskInfo(
+            volumeName: values?.volumeName ?? "Macintosh HD",
             total: Int64(values?.volumeTotalCapacity ?? 0),
             available: values?.volumeAvailableCapacityForImportantUsage ?? 0
         )

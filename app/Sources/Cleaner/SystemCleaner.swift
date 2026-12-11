@@ -11,12 +11,14 @@ final class SystemCleaner {
         case docker = "Docker"
         case simulators = "iOS Simulators"
         case android = "Android Emulators"
+        case trash = "Trash"
         var id: String { rawValue }
         var symbol: String {
             switch self {
             case .docker: return "shippingbox.circle.fill"
             case .simulators: return "iphone.gen3"
             case .android: return "candybarphone"
+            case .trash: return "trash.fill"
             }
         }
     }
@@ -26,6 +28,8 @@ final class SystemCleaner {
         case run(String, [[String]])
         /// Move these paths to the Trash.
         case trash([String])
+        /// Empty the macOS Trash through Finder.
+        case emptyTrash
     }
 
     struct Entry: Identifiable, Hashable {
@@ -45,8 +49,13 @@ final class SystemCleaner {
     private(set) var running: Set<String> = []
     private(set) var loadedOnce = false
     var lastMessage: String?
+    var lastIsError = false
+
+    /// Called after a system item is cleaned so the app can log history and refresh disk space.
+    var onCleaned: ((_ title: String, _ bytes: Int64, _ trashed: Bool) -> Void)?
 
     func entries(in group: Group) -> [Entry] { entries.filter { $0.group == group } }
+    var recommendedEntries: [Entry] { entries.filter { $0.recommended && ($0.bytes ?? 0) > 0 } }
 
     func refresh() async {
         guard !loading else { return }
@@ -55,7 +64,8 @@ final class SystemCleaner {
         async let docker = Self.dockerEntries()
         async let sims = Self.simulatorEntries()
         async let android = Self.androidEntries()
-        let results = await [docker, sims, android]
+        async let trash = Self.trashEntries()
+        let results = await [docker, sims, android, trash]
         var all: [Entry] = []
         var notes: [Group: String] = [:]
         for (group, list, note) in results {
@@ -67,34 +77,98 @@ final class SystemCleaner {
     }
 
     func clean(_ entry: Entry) async {
+        guard !running.contains(entry.id) else { return }
         running.insert(entry.id)
         defer { running.remove(entry.id) }
+        let ok = await execute(entry)
+        if ok {
+            let trashed: Bool
+            if case .trash = entry.action { trashed = true } else { trashed = false }
+            onCleaned?(entry.title, entry.bytes ?? 0, trashed)
+        }
+        await refresh()
+    }
+
+    func cleanBatch(_ list: [Entry]) async {
+        let list = list.filter { !running.contains($0.id) }
+        guard !list.isEmpty else { return }
+        var succeeded = 0
+        var failed = 0
+        var totalBytes: Int64 = 0
+        for entry in list {
+            running.insert(entry.id)
+            let ok = await execute(entry)
+            running.remove(entry.id)
+            if ok {
+                succeeded += 1
+                totalBytes += entry.bytes ?? 0
+                let trashed: Bool
+                if case .trash = entry.action { trashed = true } else { trashed = false }
+                onCleaned?(entry.title, entry.bytes ?? 0, trashed)
+            } else {
+                failed += 1
+            }
+        }
+        if failed == 0 {
+            lastIsError = false
+            lastMessage = "Cleaned \(succeeded) item\(succeeded == 1 ? "" : "s") (\(Format.bytes(totalBytes)))."
+        } else {
+            lastIsError = succeeded == 0
+            lastMessage = "Cleaned \(succeeded) item\(succeeded == 1 ? "" : "s"); \(failed) failed."
+        }
+        await refresh()
+    }
+
+    private func execute(_ entry: Entry) async -> Bool {
         switch entry.action {
         case .run(let exe, let attempts):
             var lastError = ""
             for args in attempts {
                 let r = await Shell.run(exe, args)
                 if r.status == 0 {
+                    lastIsError = false
                     lastMessage = "\(entry.title): done."
-                    lastError = ""
-                    break
+                    return true
                 }
                 lastError = r.stderr.isEmpty ? r.stdout : r.stderr
             }
-            if !lastError.isEmpty {
-                lastMessage = "\(entry.title) failed: \(lastError.trimmingCharacters(in: .whitespacesAndNewlines))"
-            }
+            lastIsError = true
+            lastMessage = "\(entry.title) failed: \(lastError.trimmingCharacters(in: .whitespacesAndNewlines))"
+            return false
         case .trash(let paths):
-            do {
-                for p in paths where FileManager.default.fileExists(atPath: p) {
-                    try FileManager.default.trashItem(at: URL(fileURLWithPath: p), resultingItemURL: nil)
+            let err: String? = await Task.detached(priority: .userInitiated) {
+                let fm = FileManager.default
+                do {
+                    for p in paths where fm.fileExists(atPath: p) {
+                        try fm.trashItem(at: URL(fileURLWithPath: p), resultingItemURL: nil)
+                    }
+                    return nil
+                } catch {
+                    return error.localizedDescription
                 }
-                lastMessage = "\(entry.title) moved to the Trash."
-            } catch {
-                lastMessage = "\(entry.title) failed: \(error.localizedDescription)"
+            }.value
+            if let err {
+                lastIsError = true
+                lastMessage = "\(entry.title) failed: \(err)"
+                return false
             }
+            lastIsError = false
+            lastMessage = "\(entry.title) moved to the Trash."
+            return true
+        case .emptyTrash:
+            let r = await Shell.run("/usr/bin/osascript", [
+                "-e", "tell application \"Finder\" to empty the trash",
+            ], timeout: 300)
+            if r.status == 0 {
+                lastIsError = false
+                lastMessage = "Trash emptied."
+                return true
+            }
+            let err = r.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            lastIsError = true
+            lastMessage = err.contains("-128") ? "Emptying Trash was cancelled." : "Could not empty Trash: \(err)"
+            return false
         }
-        await refresh()
     }
 
     // MARK: Docker
@@ -141,17 +215,21 @@ final class SystemCleaner {
         return (.docker, out, out.isEmpty ? "Nothing reported by Docker." : nil)
     }
 
-    /// "1.2GB (50%)" → bytes. Docker uses decimal units.
+    /// "1.2GB (50%)" or "1.5GiB" → bytes. Supports both decimal (KB..TB) and binary (KiB..TiB) units.
     nonisolated static func parseDockerSize(_ s: String) -> Int64? {
         let token = s.split(separator: " ").first.map(String.init) ?? ""
         let digits = token.prefix { $0.isNumber || $0 == "." }
-        guard let value = Double(digits) else { return nil }
+        guard !digits.isEmpty, let value = Double(digits) else { return nil }
         let unit = token.dropFirst(digits.count).uppercased()
         let mult: Double = switch unit {
         case "KB": 1e3
         case "MB": 1e6
         case "GB": 1e9
         case "TB": 1e12
+        case "KIB": 1024
+        case "MIB": 1_048_576
+        case "GIB": 1_073_741_824
+        case "TIB": 1_099_511_627_776
         default: 1
         }
         return Int64(value * mult)
@@ -191,6 +269,26 @@ final class SystemCleaner {
             }
         }
 
+        // SwiftUI Preview devices whose runtime is gone.
+        let previews = await Shell.run("/usr/bin/xcrun", ["simctl", "--set", "previews", "list", "devices", "unavailable", "-j"])
+        if previews.status == 0, let data = previews.stdout.data(using: .utf8),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let byRuntime = json["devices"] as? [String: [[String: Any]]] {
+            let list = byRuntime.values.flatMap { $0 }
+            if !list.isEmpty {
+                var bytes: Int64 = 0
+                for d in list {
+                    if let n = d["dataPathSize"] as? Int64 { bytes += n }
+                    else if let p = d["dataPath"] as? String { bytes += DirSize.of(p) }
+                }
+                out.append(Entry(
+                    id: "sim.previews.unavailable", group: .simulators, title: "Unavailable SwiftUI Preview simulators",
+                    detail: "\(list.count) preview devices whose runtime is no longer installed",
+                    bytes: bytes, action: .run("/usr/bin/xcrun", [["simctl", "--set", "previews", "delete", "unavailable"]]), recommended: true
+                ))
+            }
+        }
+
         // Downloaded simulator runtimes.
         let runtimes = await Shell.run("/usr/bin/xcrun", ["simctl", "runtime", "list", "-j"])
         if runtimes.status == 0, let data = runtimes.stdout.data(using: .utf8),
@@ -211,7 +309,11 @@ final class SystemCleaner {
             let newest = Dictionary(grouping: list, by: \.platform).compactMapValues { rts in
                 rts.max { $0.version.compare($1.version, options: .numeric) == .orderedAscending }?.id
             }
-            for rt in list.sorted(by: { ($0.platform, $1.version) < ($1.platform, $0.version) }) where rt.deletable {
+            let sorted = list.sorted { a, b in
+                if a.platform != b.platform { return a.platform < b.platform }
+                return a.version.compare(b.version, options: .numeric) == .orderedDescending
+            }
+            for rt in sorted where rt.deletable {
                 let isNewest = newest[rt.platform] == rt.id
                 let used = rt.lastUsed.flatMap { ISO8601DateFormatter().date(from: $0) }
                     .map { "last used \(Format.age(max(0, Int(Date().timeIntervalSince($0) / 86_400))))" } ?? "never used"
@@ -272,6 +374,30 @@ final class SystemCleaner {
         }
         return (.android, out, out.isEmpty ? "No Android emulators or system images found." : nil)
     }
+
+    // MARK: Trash
+
+    nonisolated static func trashEntries() async -> (Group, [Entry], String?) {
+        await Task.detached(priority: .userInitiated) {
+            let fm = FileManager.default
+            let trashURL = fm.homeDirectoryForCurrentUser.appendingPathComponent(".Trash")
+            do {
+                let items = try fm.contentsOfDirectory(atPath: trashURL.path).filter { $0 != ".DS_Store" }
+                if items.isEmpty {
+                    return (.trash, [], "Trash is empty.")
+                }
+                let bytes = DirSize.of(trashURL.path)
+                let entry = Entry(
+                    id: "system.trash", group: .trash, title: "Empty Trash",
+                    detail: "\(items.count) item\(items.count == 1 ? "" : "s") waiting in ~/.Trash",
+                    bytes: bytes, action: .emptyTrash, recommended: false
+                )
+                return (.trash, [entry], nil)
+            } catch {
+                return (.trash, [], "Cannot read ~/.Trash directly (macOS privacy). Open Trash in Finder to inspect or empty it.")
+            }
+        }.value
+    }
 }
 
 // MARK: - Helpers
@@ -326,14 +452,15 @@ enum Shell {
 enum DirSize {
     /// Allocated size of a folder tree (0 if unreadable).
     static func of(_ path: String) -> Int64 {
-        let keys: [URLResourceKey] = [.totalFileAllocatedSizeKey, .isRegularFileKey]
+        let keys: [URLResourceKey] = [.totalFileAllocatedSizeKey, .fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey]
+        let keySet = Set(keys)
         guard let e = FileManager.default.enumerator(
             at: URL(fileURLWithPath: path), includingPropertiesForKeys: keys, options: [], errorHandler: { _, _ in true }
         ) else { return 0 }
         var total: Int64 = 0
         for case let url as URL in e {
-            if let v = try? url.resourceValues(forKeys: Set(keys)), v.isRegularFile == true {
-                total += Int64(v.totalFileAllocatedSize ?? 0)
+            if let v = try? url.resourceValues(forKeys: keySet), v.isRegularFile == true, v.isSymbolicLink != true {
+                total += Int64(v.totalFileAllocatedSize ?? v.fileSize ?? 0)
             }
         }
         return total

@@ -72,11 +72,16 @@ final class AppUninstallerTests: XCTestCase {
         let lib = root.appendingPathComponent("Library").path
         try make("Library/Preferences/ByHost/com.acme.Widget.Helper.XYZ.plist", dir: false)
         try make("Library/Preferences/ByHost/com.acme.Widget.XYZ.plist", dir: false)
+        try make("Library/Caches/com.acme.Widget.ShipIt")
+        try make("Library/Caches/com.acme.Widget.Helper.ShipIt")
 
         let found = AppUninstaller.leftovers(
             bundleID: "com.acme.Widget", name: "Widget", otherBundleIDs: ["com.acme.Widget.Helper"], library: lib
         )
-        XCTAssertEqual(names(found), ["Library/Preferences/ByHost/com.acme.Widget.XYZ.plist"])
+        XCTAssertEqual(names(found), [
+            "Library/Preferences/ByHost/com.acme.Widget.XYZ.plist",
+            "Library/Caches/com.acme.Widget.ShipIt",
+        ])
     }
 
     func testAppleBundleIDsAreNeverMatched() throws {

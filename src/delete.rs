@@ -61,6 +61,9 @@ pub fn validate_with(
             description: label,
         });
     }
+    if is_protected_system_path(path, home) {
+        return Err("refusing to delete inside a protected system or Library folder".into());
+    }
     let mut all = rules::all();
     all.extend_from_slice(extra);
     match rules::match_existing(path, &all) {
@@ -85,9 +88,41 @@ pub fn delete_reporting(path: &Path, method: Method) -> io::Result<Option<PathBu
     }
 }
 
+/// System and app-data trees that must never be modified via generic rules
+/// (even `Marker::Always` rules such as `__pycache__` or `DerivedData`).
+/// Known global caches are matched and allowed before this check runs.
+fn is_protected_system_path(path: &Path, home: Option<&Path>) -> bool {
+    const SYSTEM_ROOTS: &[&str] = &[
+        "/System",
+        "/Library",
+        "/Applications",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/dev",
+        "/proc",
+        "/sys",
+        "/private/etc",
+        "/private/var/db",
+        "/private/var/root",
+        "/Volumes/Recovery",
+    ];
+    if SYSTEM_ROOTS.iter().any(|r| path.starts_with(r)) {
+        return true;
+    }
+    if let Some(h) = home
+        && ["Library", "Applications", ".Trash"]
+            .iter()
+            .any(|rel| path.starts_with(h.join(rel)))
+    {
+        return true;
+    }
+    false
+}
+
 /// Moves `path` to the Trash through Finder (so "Put Back" keeps working) and
-/// returns its new location. Falls back to the `trash` crate when the
-/// location can't be read, e.g. for a non-UTF-8 path.
+/// returns its new location. Falls back to the `trash` crate when Finder
+/// automation is unavailable/denied or for non-UTF-8 paths.
 #[cfg(target_os = "macos")]
 fn trash_locating(path: &Path) -> io::Result<Option<PathBuf>> {
     let Some(p) = path.to_str() else {
@@ -95,30 +130,50 @@ fn trash_locating(path: &Path) -> io::Result<Option<PathBuf>> {
             .map(|_| None)
             .map_err(|e| io::Error::other(e.to_string()));
     };
-    let quoted = p.replace('\\', "\\\\").replace('"', "\\\"");
-    let out = Command::new("osascript")
-        .arg("-e")
-        .arg(format!(
-            "tell application \"Finder\" to set r to delete (POSIX file \"{quoted}\")"
-        ))
-        .arg("-e")
-        .arg("return POSIX path of (r as alias)")
-        .output()?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(io::Error::other(if err.is_empty() {
-            "Finder could not move it to the Trash".into()
-        } else {
-            err
-        }));
+    let out = Command::new("/usr/bin/osascript")
+        .args([
+            "-e",
+            "on run argv",
+            "-e",
+            "tell application \"Finder\" to set r to delete (POSIX file (item 1 of argv) as alias)",
+            "-e",
+            "return POSIX path of (r as alias)",
+            "-e",
+            "end run",
+            p,
+        ])
+        .output();
+    match out {
+        Ok(out) if out.status.success() => {
+            let reported = String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .trim_end_matches('/')
+                .to_string();
+            Ok((!reported.is_empty())
+                .then(|| PathBuf::from(reported))
+                .filter(|t| is_in_trash(t)))
+        }
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            // User explicitly cancelled (-128): don't silently bypass with fallback.
+            if err.contains("-128") {
+                return Err(io::Error::other(err));
+            }
+            // Finder automation denied (-1743), Finder not running (-600), or headless session:
+            // fall back to the native trash crate.
+            trash::delete(path).map(|_| None).map_err(|fallback_err| {
+                let msg = if err.is_empty() {
+                    fallback_err.to_string()
+                } else {
+                    err
+                };
+                io::Error::other(msg)
+            })
+        }
+        Err(_) => trash::delete(path)
+            .map(|_| None)
+            .map_err(|e| io::Error::other(e.to_string())),
     }
-    let reported = String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .trim_end_matches('/')
-        .to_string();
-    Ok((!reported.is_empty())
-        .then(|| PathBuf::from(reported))
-        .filter(|t| is_in_trash(t)))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -344,6 +399,22 @@ mod tests {
         remove(&root.join("ro")).unwrap();
         assert!(!root.join("ro").exists());
         remove(&root.join("ro")).unwrap(); // already gone is fine
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn refuses_always_marker_inside_protected_library() {
+        let root = tmp();
+        let pycache = root.join("Library/Application Support/SomeApp/__pycache__");
+        fs::create_dir_all(&pycache).unwrap();
+        assert!(validate(&pycache, Some(&root)).is_err());
+
+        // Known global cache inside Library is still allowed.
+        let global_cache = root.join("Library/Caches/CocoaPods");
+        fs::create_dir_all(&global_cache).unwrap();
+        let ok = validate(&global_cache, Some(&root)).unwrap();
+        assert_eq!(ok.category, "global");
+
         fs::remove_dir_all(&root).unwrap();
     }
 }

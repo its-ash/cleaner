@@ -65,8 +65,11 @@ pub fn dir_stats(path: &Path, seen: &Seen) -> Stats {
 #[cfg(unix)]
 fn disk_usage(md: &fs::Metadata, seen: &Seen) -> u64 {
     use std::os::unix::fs::MetadataExt;
-    if !md.is_dir() && md.nlink() > 1 && !seen.0.lock().unwrap().insert((md.dev(), md.ino())) {
-        return 0;
+    if !md.is_dir() && md.nlink() > 1 {
+        let mut set = seen.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !set.insert((md.dev(), md.ino())) {
+            return 0;
+        }
     }
     md.blocks() * 512
 }

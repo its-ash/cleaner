@@ -51,6 +51,7 @@ struct EngineEvent: Decodable, Sendable {
     var from: String?
     // dupes
     var groups: [DupeGroup]?
+    var totalGroups: Int?
     var packages: Int?
     var wasted: Int64?
 
@@ -207,6 +208,7 @@ struct CategoryStyle {
         case "global": return .init(symbol: "internaldrive.fill", color: .teal)
         case "custom": return .init(symbol: "wand.and.stars", color: .brown)
         case "apps": return .init(symbol: "app.badge.fill", color: .indigo)
+        case "system": return .init(symbol: "shippingbox.fill", color: .teal)
         default: return .init(symbol: "folder.fill", color: .secondary)
         }
     }
@@ -216,7 +218,7 @@ struct CategoryStyle {
         "gradle": "Gradle / Android", "cocoapods": "CocoaPods", "xcode": "Xcode", "swift": "Swift Package Manager",
         "python": "Python", "dotnet": ".NET", "cmake": "C / C++ (CMake)", "elixir": "Elixir", "haskell": "Haskell",
         "zig": "Zig", "unity": "Unity", "terraform": "Terraform", "custom": "Custom rules", "global": "Global caches",
-        "apps": "Apps",
+        "apps": "Apps", "system": "Docker & Simulators",
     ]
 }
 

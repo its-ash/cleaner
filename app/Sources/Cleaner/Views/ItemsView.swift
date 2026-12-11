@@ -33,8 +33,21 @@ struct ItemsView: View {
             if items.isEmpty {
                 EmptyState(category: category)
             } else if rows.isEmpty {
-                ContentUnavailableView.search(text: search)
-                    .topAligned()
+                ContentUnavailableView {
+                    Label(search.isEmpty ? "No matching folders" : "No results for \u{201C}\(search)\u{201D}",
+                          systemImage: "line.3.horizontal.decrease.circle")
+                } description: {
+                    Text(search.isEmpty
+                         ? "No folders match the active age or tick filters."
+                         : "Try a different search term or clear the filters.")
+                } actions: {
+                    Button("Reset Filters") {
+                        search = ""
+                        olderThan = 0
+                        onlyTicked = false
+                    }
+                }
+                .topAligned()
             } else {
                 table(rows)
             }
@@ -229,6 +242,7 @@ private struct FilterBar: View {
     @Binding var olderThan: Int
     @Binding var onlyTicked: Bool
     let rows: [CleanItem]
+    @FocusState private var searchFocused: Bool
 
     var body: some View {
         HStack(spacing: 10) {
@@ -236,6 +250,7 @@ private struct FilterBar: View {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                 TextField("Filter by path, project or type", text: $search)
                     .textFieldStyle(.plain)
+                    .focused($searchFocused)
                 if !search.isEmpty {
                     Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }
                         .buttonStyle(.plain)
@@ -246,6 +261,11 @@ private struct FilterBar: View {
             .padding(.vertical, 5)
             .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 7))
             .frame(maxWidth: 340)
+            .background {
+                Button("") { searchFocused = true }
+                    .keyboardShortcut("f", modifiers: .command)
+                    .opacity(0)
+            }
 
             Picker("Untouched for", selection: $olderThan) {
                 Text("Any age").tag(0)
@@ -316,14 +336,16 @@ private struct SelectionBar: View {
             Toggle("Move to Trash", isOn: Binding(get: { prefs.useTrash }, set: { prefs.useTrash = $0 }))
                 .toggleStyle(.checkbox)
                 .help("Trashed folders can be put back from Finder, but don't free space until you empty the Trash.")
+            let isSubset = ticked.count != model.markedItems.count
             Button {
                 model.requestClean(ticked)
             } label: {
-                Label(ticked.isEmpty ? "Clean" : "Clean \(Format.bytes(tickedBytes))",
+                Label(ticked.isEmpty ? "Clean" : (isSubset ? "Clean Shown \(Format.bytes(tickedBytes))" : "Clean \(Format.bytes(tickedBytes))"),
                       systemImage: prefs.useTrash ? "trash" : "sparkles")
             }
             .buttonStyle(.borderedProminent)
             .disabled(ticked.isEmpty || model.phase.isBusy)
+            .help(isSubset ? "Clean the \(ticked.count) ticked folders shown in this view" : "Clean the ticked folders (⌘⌫)")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 9)

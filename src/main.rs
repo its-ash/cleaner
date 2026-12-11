@@ -4,6 +4,7 @@ use cleaner::{global, project, rules, scan, size};
 use console::style;
 use dialoguer::{Confirm, MultiSelect, theme::ColorfulTheme};
 use rayon::prelude::*;
+use serde::Serialize;
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
@@ -70,11 +71,20 @@ struct Cli {
     #[arg(long, value_name = "MB")]
     min_size: Option<u64>,
 
+    /// User-defined rule, NAME:MARKER[,MARKER..][:DESCRIPTION] (repeatable)
+    #[arg(long = "rule", value_name = "SPEC")]
+    rules: Vec<String>,
+
+    /// Print results as JSON (for scripts and CI)
+    #[arg(long)]
+    json: bool,
+
     /// Print every rule and exit
     #[arg(long)]
     list_rules: bool,
 }
 
+#[derive(Serialize)]
 struct Item {
     path: PathBuf,
     category: &'static str,
@@ -101,7 +111,15 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
     let home = cleaner::home_dir();
 
     // --- rule selection -----------------------------------------------------
-    let known = rules::categories();
+    let custom: Vec<&'static rules::Rule> = cli
+        .rules
+        .iter()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| rules::parse_custom(s))
+        .collect::<Result<_, _>>()?;
+    let mut known = rules::categories();
+    known.push(rules::CUSTOM);
+    known.push("global");
     let normalize = |v: &[String]| -> Result<Vec<String>, String> {
         v.iter()
             .map(|c| c.trim().to_lowercase())
@@ -120,8 +138,12 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
     };
     let only = normalize(&cli.only)?;
     let skip = normalize(&cli.skip)?;
+    let include_global = cli.global
+        && (only.is_empty() || only.iter().any(|c| c == "global"))
+        && !skip.iter().any(|c| c == "global");
     let active: Vec<&'static rules::Rule> = rules::RULES
         .iter()
+        .chain(custom.iter().copied())
         .filter(|r| cli.aggressive || !r.aggressive)
         .filter(|r| only.is_empty() || only.iter().any(|c| c == r.category))
         .filter(|r| !skip.iter().any(|c| c == r.category))
@@ -138,9 +160,19 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         .map(|p| fs::canonicalize(p).map_err(|e| format!("{}: {e}", p.display())))
         .collect::<Result<_, _>>()?;
 
+    let user_excludes: Vec<PathBuf> = cli
+        .exclude
+        .iter()
+        .filter_map(|p| fs::canonicalize(p).ok())
+        .collect();
+    let roots: Vec<PathBuf> = roots
+        .into_iter()
+        .filter(|r| !user_excludes.iter().any(|x| r.starts_with(x)))
+        .collect();
+
     // System and app-data locations are never descended into.
     let mut excludes = cleaner::default_excludes(home.as_deref());
-    excludes.extend(cli.exclude.iter().filter_map(|p| fs::canonicalize(p).ok()));
+    excludes.extend(user_excludes.iter().cloned());
 
     let opts = scan::ScanOptions {
         rules: active,
@@ -149,15 +181,17 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
     };
 
     // --- scan ---------------------------------------------------------------
-    eprintln!(
-        "{} {}",
-        style("Scanning").cyan().bold(),
-        roots
-            .iter()
-            .map(|r| pretty(r, &home))
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
+    if !cli.json {
+        eprintln!(
+            "{} {}",
+            style("Scanning").cyan().bold(),
+            roots
+                .iter()
+                .map(|r| pretty(r, &home))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
 
     let mut seen_paths = HashSet::new();
     let mut found: Vec<(PathBuf, &'static str, &'static str)> = Vec::new();
@@ -168,19 +202,23 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             }
         }
     }
-    if cli.global {
+    if include_global {
         match &home {
             Some(h) => {
                 for (label, path) in global::caches(h) {
+                    if user_excludes.iter().any(|x| path.starts_with(x)) {
+                        continue;
+                    }
                     if seen_paths.insert(path.clone()) {
                         found.push((path, "global", label));
                     }
                 }
             }
-            None => eprintln!(
+            None if !cli.json => eprintln!(
                 "{} $HOME not set, skipping --global",
                 style("warning:").yellow()
             ),
+            None => {}
         }
     }
     // Drop entries nested inside other entries (overlapping roots).
@@ -191,15 +229,17 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         });
     }
 
-    eprintln!(
-        "{} {} folders",
-        style("Measuring").cyan().bold(),
-        deduped.len()
-    );
-    let seen = size::Seen::default();
+    if !cli.json {
+        eprintln!(
+            "{} {} folders",
+            style("Measuring").cyan().bold(),
+            deduped.len()
+        );
+    }
     let mut items: Vec<Item> = deduped
         .into_par_iter()
         .map(|(path, (category, description))| {
+            let seen = size::Seen::default();
             let size = size::dir_size(&path, &seen);
             Item {
                 path,
@@ -215,14 +255,36 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
     items.sort_by_key(|i| std::cmp::Reverse(i.size));
 
     if items.is_empty() {
-        println!("{}", style("Nothing to clean.").green());
+        if cli.json {
+            println!(
+                r#"{{"items":[],"total_bytes":0,"deleted":0,"failed":0,"freed":0,"dry_run":{}}}"#,
+                cli.dry_run
+            );
+        } else {
+            println!("{}", style("Nothing to clean.").green());
+        }
         return Ok(ExitCode::SUCCESS);
     }
 
-    print_items(&items, &home);
+    if !cli.json {
+        print_items(&items, &home);
+    }
 
     if cli.dry_run {
-        println!("\n{}", style("Dry run: nothing was deleted.").dim());
+        if cli.json {
+            let total: u64 = items.iter().map(|i| i.size).sum();
+            let out = serde_json::json!({
+                "items": items,
+                "total_bytes": total,
+                "dry_run": true,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+            );
+        } else {
+            println!("\n{}", style("Dry run: nothing was deleted.").dim());
+        }
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -316,32 +378,56 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
     };
     let mut freed = 0;
     let mut failures = 0;
+    let mut failed_entries = Vec::new();
     for (item, res) in &results {
         match res {
             Ok(()) => freed += item.size,
             Err(e) => {
                 failures += 1;
-                eprintln!(
-                    "{} {}: {e}",
-                    style("failed").red(),
-                    pretty(&item.path, &home)
-                );
+                if cli.json {
+                    failed_entries.push(serde_json::json!({
+                        "path": item.path,
+                        "error": e.to_string(),
+                    }));
+                } else {
+                    eprintln!(
+                        "{} {}: {e}",
+                        style("failed").red(),
+                        pretty(&item.path, &home)
+                    );
+                }
             }
         }
     }
-    println!(
-        "\n{} {} folders, {} {}",
-        style(if cli.trash { "Trashed" } else { "Deleted" })
-            .green()
-            .bold(),
-        results.len() - failures,
-        if cli.trash {
-            "empty the Trash to free"
-        } else {
-            "freed"
-        },
-        style(size::human(freed)).green().bold()
-    );
+    if cli.json {
+        let out = serde_json::json!({
+            "items": selected,
+            "deleted": results.len() - failures,
+            "failed": failures,
+            "failures": failed_entries,
+            "freed": freed,
+            "trash": cli.trash,
+            "dry_run": false,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "\n{} {} folders, {} {}",
+            style(if cli.trash { "Trashed" } else { "Deleted" })
+                .green()
+                .bold(),
+            results.len() - failures,
+            if cli.trash {
+                "empty the Trash to free"
+            } else {
+                "freed"
+            },
+            style(size::human(freed)).green().bold()
+        );
+    }
     Ok(if failures > 0 {
         ExitCode::FAILURE
     } else {

@@ -32,6 +32,7 @@ struct AppsView: View {
     /// Leftover path → ticked or not, where the user changed the default.
     @State private var overrides: [String: Bool] = [:]
     @State private var confirming = false
+    @State private var confirmingLeftoversOnly = false
 
     static let largeBytes: Int64 = 500 * 1_048_576
     static let unusedDays = 90
@@ -58,7 +59,9 @@ struct AppsView: View {
                     apps: selectedApps,
                     isChosen: isChosen,
                     toggle: { overrides[$0.path] = !isChosen($0) },
-                    uninstall: { confirming = true }
+                    setAllLeftovers: { items, on in for l in items { overrides[l.path] = on } },
+                    uninstall: { confirming = true },
+                    cleanLeftoversOnly: { confirmingLeftoversOnly = true }
                 )
                 .frame(width: 330)
             }
@@ -77,6 +80,17 @@ struct AppsView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text(confirmMessage)
+        }
+        .confirmationDialog(
+            removableSelection.first.map { "Remove leftovers of \($0.name)?" } ?? "Remove leftovers?",
+            isPresented: $confirmingLeftoversOnly
+        ) {
+            Button("Move Leftovers to Trash", role: .destructive) { runCleanLeftoversOnly() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            let extra = chosenLeftovers
+            let bytes = extra.reduce(Int64(0)) { $0 + $1.size }
+            Text("\(removableSelection.first?.name ?? "The app") stays installed. \(extra.count) Library item\(extra.count == 1 ? "" : "s") (\(Format.bytes(bytes))) will be moved to the Trash.")
         }
     }
 
@@ -239,6 +253,13 @@ struct AppsView: View {
             selection.subtract(apps.map(\.path).filter { uninstaller.app(at: $0) == nil })
         }
     }
+
+    private func runCleanLeftoversOnly() {
+        guard let app = removableSelection.first, removableSelection.count == 1 else { return }
+        let chosen = Set(chosenLeftovers.map(\.path))
+        guard !chosen.isEmpty else { return }
+        Task { await uninstaller.cleanLeftovers(for: app, leftovers: chosen) }
+    }
 }
 
 // MARK: - Row
@@ -349,7 +370,9 @@ private struct AppInspector: View {
     let apps: [InstalledApp]
     let isChosen: (AppLeftover) -> Bool
     let toggle: (AppLeftover) -> Void
+    let setAllLeftovers: ([AppLeftover], Bool) -> Void
     let uninstall: () -> Void
+    let cleanLeftoversOnly: () -> Void
 
     var body: some View {
         ScrollView {
@@ -394,6 +417,9 @@ private struct AppInspector: View {
             Text(app.name).font(.title3.weight(.semibold)).multilineTextAlignment(.center)
             HStack(spacing: 6) {
                 KindPill(app: app)
+                if uninstaller.isRunning(app) {
+                    Pill(text: "Running", color: .green, symbol: "circle.fill")
+                }
                 if let v = app.version { Text("Version \(v)").font(.caption).foregroundStyle(.secondary) }
             }
         }
@@ -450,6 +476,13 @@ private struct AppInspector: View {
                 Spacer()
                 if uninstaller.findingLeftovers.contains(app.path) {
                     ProgressView().controlSize(.small)
+                } else if let items = uninstaller.leftovers[app.path], !items.isEmpty {
+                    let allSelected = items.allSatisfy(isChosen)
+                    Button(allSelected ? "None" : "All") {
+                        setAllLeftovers(items, !allSelected)
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
                 }
             }
             if let items = uninstaller.leftovers[app.path] {
@@ -464,6 +497,18 @@ private struct AppInspector: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
+                    }
+                    let chosenCount = items.filter(isChosen).count
+                    if chosenCount > 0 {
+                        Divider()
+                        Button {
+                            cleanLeftoversOnly()
+                        } label: {
+                            Label("Clean \(chosenCount) Leftover\(chosenCount == 1 ? "" : "s") Only…", systemImage: "trash")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.link)
+                        .disabled(uninstaller.uninstalling)
                     }
                 }
             } else if !uninstaller.findingLeftovers.contains(app.path) {
@@ -513,13 +558,14 @@ private struct AppInspector: View {
     }
 
     private var footer: some View {
+        let scanningLeftovers = removable.contains { uninstaller.findingLeftovers.contains($0.path) }
         let leftoverBytes = removable.flatMap { uninstaller.leftovers[$0.path] ?? [] }.filter(isChosen).reduce(0) { $0 + $1.size }
         let total = removable.reduce(0) { $0 + ($1.size ?? 0) } + leftoverBytes
         return VStack(spacing: 6) {
             Button(action: uninstall) {
                 HStack {
-                    if uninstaller.uninstalling { ProgressView().controlSize(.small) }
-                    Text(uninstaller.uninstalling ? "Uninstalling…" : (removable.count == 1 ? "Uninstall" : "Uninstall \(removable.count) Apps"))
+                    if uninstaller.uninstalling || scanningLeftovers { ProgressView().controlSize(.small) }
+                    Text(uninstaller.uninstalling ? "Uninstalling…" : (scanningLeftovers ? "Scanning leftovers…" : (removable.count == 1 ? "Uninstall" : "Uninstall \(removable.count) Apps")))
                         .fontWeight(.semibold)
                     Spacer()
                     Text(Format.bytes(total)).monospacedDigit()
@@ -529,7 +575,7 @@ private struct AppInspector: View {
             .buttonStyle(.borderedProminent)
             .tint(.red)
             .controlSize(.large)
-            .disabled(uninstaller.uninstalling)
+            .disabled(uninstaller.uninstalling || scanningLeftovers)
             Text("Moves to the Trash: you can put it back.")
                 .font(.caption2)
                 .foregroundStyle(.secondary)

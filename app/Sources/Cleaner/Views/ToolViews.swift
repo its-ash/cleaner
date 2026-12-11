@@ -21,16 +21,40 @@ struct DuplicatesView: View {
                 } actions: {
                     if sources.isEmpty {
                         Button("Scan") { model.scan() }.disabled(model.phase.isBusy)
+                    } else if model.dupesRunning {
+                        VStack(spacing: 8) {
+                            dupesProgressView
+                            Button("Stop") { model.stopDuplicates() }.controlSize(.small)
+                        }
                     } else {
                         Button("Find Duplicates") { model.findDuplicates() }
                             .buttonStyle(.borderedProminent)
-                            .disabled(model.dupesRunning)
                     }
-                    if model.dupesRunning { ProgressView().controlSize(.small) }
                 }
                 .topAligned()
             } else {
                 list
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var dupesProgressView: some View {
+        VStack(spacing: 4) {
+            if model.dupesPhase == "measuring" && model.dupesProgressTotal > 0 {
+                ProgressView(value: Double(model.dupesProgressDone), total: Double(max(model.dupesProgressTotal, 1)))
+                    .frame(width: 240)
+                Text("Measuring \(model.dupesProgressDone) of \(model.dupesProgressTotal) packages…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Reading package manifests…").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            if let cur = model.dupesCurrent {
+                Text(cur).font(.caption2.monospaced()).foregroundStyle(.tertiary).lineLimit(1)
             }
         }
     }
@@ -43,10 +67,19 @@ struct DuplicatesView: View {
                 HStack(spacing: 16) {
                     StatCard(title: "Duplicated", value: Format.bytes(model.dupesWasted),
                              detail: "space taken by extra copies", symbol: "square.on.square", tint: .pink)
-                    StatCard(title: "Packages", value: model.dupes.count.formatted(),
+                    StatCard(title: "Packages", value: max(model.dupesTotalGroups, model.dupes.count).formatted(),
                              detail: "installed in more than one project", symbol: "shippingbox", tint: .purple)
                     StatCard(title: "Scanned", value: (model.dupesScanned ?? 0).formatted(),
                              detail: "node_modules folders, \(model.dupesPackages.formatted()) packages", symbol: "folder", tint: .blue)
+                }
+                if model.dupesRunning {
+                    Card {
+                        HStack {
+                            dupesProgressView
+                            Spacer()
+                            Button("Stop") { model.stopDuplicates() }.controlSize(.small)
+                        }
+                    }
                 }
                 Card {
                     HStack(alignment: .top, spacing: 12) {
@@ -73,7 +106,10 @@ struct DuplicatesView: View {
                         .frame(maxWidth: .infinity)
                         .padding()
                 } else {
-                    Card(title: "Most duplicated") {
+                    let cardTitle = model.dupesTotalGroups > model.dupes.count
+                        ? "Most duplicated (top \(model.dupes.count) of \(model.dupesTotalGroups))"
+                        : "Most duplicated"
+                    Card(title: cardTitle) {
                         ForEach(groups) { g in
                             row(g)
                             if g.id != groups.last?.id { Divider() }
@@ -114,10 +150,11 @@ struct DuplicatesView: View {
                 Text(g.version).font(.caption.monospaced()).foregroundStyle(.secondary)
                 Spacer()
                 Text("\(g.copies) copies").font(.caption).foregroundStyle(.secondary)
+                let perCopy = g.bytes / Int64(max(g.copies, 1))
                 Text(Format.bytes(g.wasted))
                     .monospacedDigit().fontWeight(.semibold)
                     .frame(width: 80, alignment: .trailing)
-                    .help("\(Format.bytes(g.bytes)) per copy")
+                    .help("\(Format.bytes(g.bytes)) total · ~\(Format.bytes(perCopy)) per copy")
             }
         }
     }
@@ -128,17 +165,29 @@ struct DuplicatesView: View {
 struct SystemView: View {
     @Environment(AppModel.self) private var model
     @State private var confirm: SystemCleaner.Entry?
+    @State private var confirmSafe = false
 
     var body: some View {
         let system = model.system
+        let safeItems = system.recommendedEntries
+        let safeBytes = safeItems.reduce(Int64(0)) { $0 + ($1.bytes ?? 0) }
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                HStack {
+                HStack(spacing: 10) {
                     Text("Space used by developer tools outside your projects. Each item is cleaned with the tool's own command (docker prune, simctl delete) or moved to the Trash.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                     Spacer()
                     if system.loading { ProgressView().controlSize(.small) }
+                    if !safeItems.isEmpty {
+                        Button {
+                            confirmSafe = true
+                        } label: {
+                            Label("Clean Safe (\(Format.bytes(safeBytes)))", systemImage: "sparkles")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(system.loading || !system.running.isEmpty)
+                    }
                     Button {
                         Task { await system.refresh() }
                     } label: {
@@ -147,24 +196,20 @@ struct SystemView: View {
                     .disabled(system.loading)
                 }
                 if let message = system.lastMessage {
-                    HStack {
-                        Image(systemName: message.contains("failed") ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                            .foregroundStyle(message.contains("failed") ? .orange : .green)
-                        Text(message).font(.callout).textSelection(.enabled)
-                        Spacer()
-                        Button { system.lastMessage = nil } label: { Image(systemName: "xmark") }
-                            .buttonStyle(.borderless)
-                    }
-                    .padding(10)
-                    .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))
+                    BannerView(text: message, isError: system.lastIsError, onClose: { system.lastMessage = nil })
                 }
                 ForEach(SystemCleaner.Group.allCases) { group in
                     let entries = system.entries(in: group)
                     Card {
                         HStack {
-                            Image(systemName: group.symbol).foregroundStyle(.teal)
+                            Image(systemName: group.symbol).foregroundStyle(group == .trash ? .orange : .teal)
                             Text(group.rawValue).font(.headline)
                             Spacer()
+                            if group == .trash {
+                                Button("Open in Finder") { model.openTrashInFinder() }
+                                    .buttonStyle(.link)
+                                    .font(.callout)
+                            }
                             if !entries.isEmpty {
                                 Text(Format.bytes(entries.reduce(0) { $0 + ($1.bytes ?? 0) }))
                                     .monospacedDigit().foregroundStyle(.secondary)
@@ -187,7 +232,7 @@ struct SystemView: View {
         .task {
             if !system.loadedOnce { await system.refresh() }
         }
-        .confirmationDialog(confirm.map { "Clean \($0.title)?" } ?? "",
+        .confirmationDialog(confirm.map { confirmTitle($0) } ?? "",
                             isPresented: Binding(get: { confirm != nil }, set: { if !$0 { confirm = nil } }),
                             presenting: confirm) { e in
             Button(actionTitle(e), role: .destructive) {
@@ -195,6 +240,14 @@ struct SystemView: View {
             }
         } message: { e in
             Text(confirmMessage(e))
+        }
+        .confirmationDialog("Clean \(safeItems.count) safe item\(safeItems.count == 1 ? "" : "s")?", isPresented: $confirmSafe) {
+            Button("Clean \(Format.bytes(safeBytes))", role: .destructive) {
+                let targets = safeItems
+                Task { await system.cleanBatch(targets) }
+            }
+        } message: {
+            Text("Will clean:\n" + safeItems.map { "• \($0.title) (\(Format.bytes($0.bytes)))" }.joined(separator: "\n") + "\n\nThis can't be undone.")
         }
     }
 
@@ -204,11 +257,7 @@ struct SystemView: View {
                 HStack(spacing: 6) {
                     Text(e.title).fontWeight(.medium)
                     if e.recommended {
-                        Text("safe")
-                            .font(.caption2)
-                            .padding(.horizontal, 4)
-                            .background(.green.opacity(0.18), in: Capsule())
-                            .foregroundStyle(.green)
+                        Pill(text: "safe", color: .green)
                     }
                 }
                 Text(e.detail).font(.caption).foregroundStyle(.secondary)
@@ -217,19 +266,27 @@ struct SystemView: View {
             Text(Format.bytes(e.bytes)).monospacedDigit().foregroundStyle(.secondary)
                 .frame(width: 80, alignment: .trailing)
             if model.system.running.contains(e.id) {
-                ProgressView().controlSize(.small).frame(width: 70)
+                ProgressView().controlSize(.small).frame(width: 78)
             } else {
                 Button(actionTitle(e)) { confirm = e }
                     .controlSize(.small)
-                    .frame(width: 70)
+                    .frame(width: 78)
             }
         }
         .padding(.vertical, 2)
     }
 
+    private func confirmTitle(_ e: SystemCleaner.Entry) -> String {
+        if case .emptyTrash = e.action { return "Empty the Trash?" }
+        return "Clean \(e.title)?"
+    }
+
     private func actionTitle(_ e: SystemCleaner.Entry) -> String {
-        if case .trash = e.action { return "Trash" }
-        return "Clean"
+        switch e.action {
+        case .trash: return "Trash"
+        case .emptyTrash: return "Empty"
+        case .run: return "Clean"
+        }
     }
 
     private func confirmMessage(_ e: SystemCleaner.Entry) -> String {
@@ -241,6 +298,8 @@ struct SystemView: View {
         case .trash(let paths):
             return "Moves \(paths.count == 1 ? "this folder" : "these \(paths.count) items") to the Trash:\n"
                 + paths.map(Format.path).joined(separator: "\n")
+        case .emptyTrash:
+            return "Permanently deletes everything in your Trash (\(Format.bytes(e.bytes))). This can't be undone."
         }
     }
 }

@@ -146,11 +146,11 @@ extension BannerView where Actions == EmptyView {
 }
 
 /// A circular usage ring with a label in the middle.
-struct UsageRing: View {
+struct UsageRing<Center: View>: View {
     /// Segments as fractions of the whole, drawn in order.
     let segments: [(Double, Color)]
     var lineWidth: CGFloat = 14
-    var center: AnyView
+    @ViewBuilder let center: () -> Center
 
     var body: some View {
         ZStack {
@@ -162,7 +162,7 @@ struct UsageRing: View {
                     .stroke(seg.1, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
                     .rotationEffect(.degrees(-90))
             }
-            center
+            center()
         }
         .animation(.smooth, value: segments.map(\.0))
     }

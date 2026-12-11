@@ -76,6 +76,8 @@ cleaner ~/Projects -y                # no prompt (for scripts / cron)
 cleaner ~/Projects --trash           # move to the Trash instead of deleting
 cleaner ~/Projects --older-than 90   # only projects untouched for 90+ days
 cleaner ~/Projects --min-size 100    # ignore folders under 100 MB
+cleaner ~/Projects --rule vendor:composer.json  # custom folder:marker rule
+cleaner ~/Projects --dry-run --json  # machine-readable JSON report
 ```
 
 Categories: `node, rust, java, flutter, gradle, cocoapods, xcode, swift, python, dotnet, cmake, elixir, haskell, zig, unity, terraform`.

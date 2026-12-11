@@ -257,6 +257,7 @@ final class AppUninstaller {
                     other.count > id.count && other.hasPrefix(id + ".") && entry.hasPrefix(other + ".")
                 }
             }
+            matching("Caches", "Caches") { ownedPrefix($0) }
             matching("Preferences/ByHost", "Preferences") { ownedPrefix($0) && $0.hasSuffix(".plist") }
             matching("LaunchAgents", "Launch Agents") { ($0 == id + ".plist" || ownedPrefix($0)) && $0.hasSuffix(".plist") }
             // Group containers look like "TEAMID.com.foo.shared" or "group.com.foo".
@@ -304,6 +305,8 @@ final class AppUninstaller {
     }
 
     /// Moves the apps and the chosen leftovers to the Trash.
+    /// If trashing an app itself fails (e.g. cancelled admin prompt), its leftovers
+    /// are left untouched so the app's settings and data aren't lost.
     func uninstall(_ targets: [InstalledApp], leftovers chosen: Set<String>) async {
         guard !uninstalling else { return }
         let targets = targets.filter { !$0.isProtected }
@@ -314,6 +317,7 @@ final class AppUninstaller {
         var removed: [String: String] = [:]
         var failures: [String] = []
         var bytes: Int64 = 0
+        let library = FileManager.default.homeDirectoryForCurrentUser.path + "/Library/"
         for app in targets {
             if isRunning(app), !(await quit(app)) {
                 failures.append("\(app.name) is still running")
@@ -324,9 +328,19 @@ final class AppUninstaller {
                 failures.append("\(app.name) changed on disk; skipped")
                 continue
             }
-            let library = FileManager.default.homeDirectoryForCurrentUser.path + "/Library/"
+            switch await Self.trash(app.path) {
+            case .success(let to):
+                removed[app.path] = to
+                bytes += app.size ?? 0
+            case .failure(let error):
+                failures.append("\(Format.path(app.path)): \(error.localizedDescription)")
+                continue
+            }
             let own = (leftovers[app.path] ?? []).filter { chosen.contains($0.path) && $0.path.hasPrefix(library) }
-            for item in [AppLeftover(path: app.path, kind: "App", size: app.size ?? 0)] + own {
+            for item in own {
+                if item.kind == "Launch Agents" {
+                    await Self.bootoutLaunchAgent(item.path)
+                }
                 switch await Self.trash(item.path) {
                 case .success(let to):
                     removed[item.path] = to
@@ -345,7 +359,15 @@ final class AppUninstaller {
             onUninstalled?(removedApps.map(\.name), Array(removed.keys), bytes)
         }
         let names = removedApps.map(\.name)
-        let done = names.isEmpty ? "" : "Moved \(names.count == 1 ? names[0] : "\(names.count) apps") and \(removed.count - names.count) leftover items (\(Format.bytes(bytes))) to the Trash."
+        let leftoverCount = max(0, removed.count - names.count)
+        let done: String
+        if names.isEmpty {
+            done = ""
+        } else if leftoverCount == 0 {
+            done = "Moved \(names.count == 1 ? names[0] : "\(names.count) apps") (\(Format.bytes(bytes))) to the Trash."
+        } else {
+            done = "Moved \(names.count == 1 ? names[0] : "\(names.count) apps") and \(leftoverCount) leftover item\(leftoverCount == 1 ? "" : "s") (\(Format.bytes(bytes))) to the Trash."
+        }
         message = Banner(
             text: failures.isEmpty ? done : ([done] + ["Couldn't remove: " + failures.joined(separator: "; ")]).filter { !$0.isEmpty }.joined(separator: " "),
             isError: !failures.isEmpty && names.isEmpty,
@@ -353,35 +375,89 @@ final class AppUninstaller {
         )
     }
 
+    /// Removes only the selected Library leftovers for an app while keeping the app installed.
+    func cleanLeftovers(for app: InstalledApp, leftovers chosen: Set<String>) async {
+        guard !uninstalling, !app.isProtected else { return }
+        let library = FileManager.default.homeDirectoryForCurrentUser.path + "/Library/"
+        let own = (leftovers[app.path] ?? []).filter { chosen.contains($0.path) && $0.path.hasPrefix(library) }
+        guard !own.isEmpty else { return }
+        uninstalling = true
+        defer { uninstalling = false }
+
+        var removed: [String: String] = [:]
+        var failures: [String] = []
+        var bytes: Int64 = 0
+        for item in own {
+            if item.kind == "Launch Agents" {
+                await Self.bootoutLaunchAgent(item.path)
+            }
+            switch await Self.trash(item.path) {
+            case .success(let to):
+                removed[item.path] = to
+                bytes += item.size
+            case .failure(let error):
+                failures.append("\(Format.path(item.path)): \(error.localizedDescription)")
+            }
+        }
+        if !removed.isEmpty {
+            leftovers[app.path]?.removeAll { removed[$0.path] != nil }
+            lastRemoved = removed
+            onUninstalled?([app.name], Array(removed.keys), bytes)
+        }
+        let done = removed.isEmpty ? "" : "Moved \(removed.count) leftover item\(removed.count == 1 ? "" : "s") of \(app.name) (\(Format.bytes(bytes))) to the Trash."
+        message = Banner(
+            text: failures.isEmpty ? done : ([done] + ["Couldn't remove: " + failures.joined(separator: "; ")]).filter { !$0.isEmpty }.joined(separator: " "),
+            isError: !failures.isEmpty && removed.isEmpty,
+            canPutBack: !removed.isEmpty
+        )
+    }
+
     /// Puts the last uninstall back where it was. Never overwrites anything.
     func putBack() async {
         let pairs = lastRemoved
-        guard !pairs.isEmpty else { return }
-        var restored = 0
-        var failed: [String] = []
-        for (original, trashed) in pairs.sorted(by: { $0.key < $1.key }) {
+        guard !uninstalling, !pairs.isEmpty else { return }
+        uninstalling = true
+        defer { uninstalling = false }
+        let sorted = pairs.sorted(by: { $0.key < $1.key })
+        let (restored, failed, remaining) = await Task.detached(priority: .userInitiated) { () -> (Int, [String], [String: String]) in
             let fm = FileManager.default
-            guard fm.fileExists(atPath: trashed), !fm.fileExists(atPath: original) else {
-                failed.append(Format.path(original)); continue
-            }
-            do {
-                try fm.moveItem(atPath: trashed, toPath: original)
-                restored += 1
-            } catch {
-                // Root-owned apps need Finder (which asks for a password).
-                if await Self.finderMove(trashed, toFolder: (original as NSString).deletingLastPathComponent) {
-                    restored += 1
-                } else {
+            var restored = 0
+            var failed: [String] = []
+            var remaining: [String: String] = [:]
+            for (original, trashed) in sorted {
+                guard fm.fileExists(atPath: trashed), !fm.fileExists(atPath: original) else {
                     failed.append(Format.path(original))
+                    continue
+                }
+                do {
+                    try fm.moveItem(atPath: trashed, toPath: original)
+                    restored += 1
+                } catch {
+                    // Root-owned apps need Finder (which asks for a password).
+                    if await Self.finderMove(trashed, toFolder: (original as NSString).deletingLastPathComponent) {
+                        restored += 1
+                    } else {
+                        failed.append(Format.path(original))
+                        remaining[original] = trashed
+                    }
                 }
             }
-        }
-        lastRemoved = [:]
+            return (restored, failed, remaining)
+        }.value
+        lastRemoved = remaining
         message = Banner(
-            text: failed.isEmpty ? "Put back \(restored) items." : "Put back \(restored) items; couldn't restore \(failed.joined(separator: ", ")).",
-            isError: !failed.isEmpty
+            text: failed.isEmpty ? "Put back \(restored) item\(restored == 1 ? "" : "s")." : "Put back \(restored) item\(restored == 1 ? "" : "s"); couldn't restore \(failed.joined(separator: ", ")).",
+            isError: !failed.isEmpty,
+            canPutBack: !remaining.isEmpty
         )
+        leftovers = [:]
         await refresh()
+    }
+
+    /// Best-effort unload of a user LaunchAgent before trashing its plist.
+    nonisolated static func bootoutLaunchAgent(_ plistPath: String) async {
+        let domain = "gui/\(getuid())"
+        _ = await Shell.run("/bin/launchctl", ["bootout", domain, plistPath], timeout: 10)
     }
 
     struct TrashError: LocalizedError {
